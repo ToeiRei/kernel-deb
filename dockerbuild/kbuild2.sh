@@ -63,6 +63,8 @@ UPLOAD_PACKAGECLOUD=false
 UPLOAD_NEXUS=false
 # Set to 'true' to only perform the GitHub release step, skipping the build.
 PUBLISH_ONLY=false
+# Set to 'true' to perform the build and packaging steps without publishing or uploading.
+DRY_RUN=false
 # Set to 'true' to run an interactive 'make menuconfig' session.
 MENUCONFIG=false
 # Holds the target kernel version (e.g., "6.9.3"). If empty, the script auto-detects the latest.
@@ -227,6 +229,7 @@ parse_args() {
             --upload-nexus) UPLOAD_NEXUS=true ;;
             --upload-pkgcloud|--upload-packagecloud) UPLOAD_PACKAGECLOUD=true ;;
             --publish) PUBLISH_ONLY=true ;;
+            --dry-run) DRY_RUN=true ;;
 	    --menuconfig) MENUCONFIG=true ;;
             --arch)
                 shift
@@ -267,6 +270,7 @@ Options:
   --upload-nexus                 Upload built packages to Nexus
   --upload-pkgcloud              Upload packages to Packagecloud
   --publish                      Only publish release to GitHub (no build)
+  --dry-run                      Build and package without uploading or publishing
   --menuconfig                   Runs make menuconfig on a config
   --arch <arch>                  Set target architecture (e.g. x86_64, arm64)
   --cross-compile <prefix>       Set cross-compiler prefix (e.g. aarch64-linux-gnu-)
@@ -278,6 +282,7 @@ Examples:
   $SCRIPT_NAME 6.9.3 --vm         # Builds stripped kernel for 6.9.3
   $SCRIPT_NAME 6.9.3 --arch arm64 --cross-compile aarch64-linux-gnu- --suffix test
   $SCRIPT_NAME 6.9.3 --publish    # Only publish GitHub release
+  $SCRIPT_NAME 6.9.3 --dry-run    # Build and package without uploading or publishing
 EOF
     exit 0
 }
@@ -530,6 +535,11 @@ enrich_diff_markdown() {
 # the final .zip archives as release assets.
 ##
 release_to_github() {
+    if [[ "$DRY_RUN" == true ]]; then
+        log "Dry run: skipping GitHub release and asset publication for $1." "INFO"
+        return
+    fi
+
     pushd "/gitrepo" >/dev/null || fatal "Cannot change directory to Git repo"
     
     # Step 1: Set the Git repository's directory as safe.
@@ -1238,6 +1248,13 @@ package_kernel() {
 # based on the command-line flags and configuration.
 ##
 upload_kernel() {
+    if [[ "$DRY_RUN" == true ]]; then
+        if [[ "$UPLOAD_PACKAGECLOUD" == true || "$UPLOAD_NEXUS" == true ]]; then
+            log "Dry run: skipping Packagecloud and Nexus package uploads." "INFO"
+        fi
+        return
+    fi
+
     # If neither upload flag is enabled, simply return.
     [[ "$UPLOAD_PACKAGECLOUD" == false && "$UPLOAD_NEXUS" == false ]] && return
 
@@ -1387,7 +1404,7 @@ log_environment() {
     log $"Build Environment:
 Kernel: ${KERNEL_VERSION} | CPUs: $(nproc) | Mem: $(free -h | awk '/Mem:/{print $2}')
 Toolchain: $(gcc --version | head -n1) | CC: ${CCOPTS:-system default}
-Options: LLVM=$USE_LLVM, RT=$USE_RT, VM=$USE_VM, PATCHES=$ADD_PATCHES, UPLOAD_NEXUS=$UPLOAD_NEXUS, UPLOAD_PACKAGECLOUD=$UPLOAD_PACKAGECLOUD" "INFO"
+Options: LLVM=$USE_LLVM, RT=$USE_RT, VM=$USE_VM, PATCHES=$ADD_PATCHES, DRY_RUN=$DRY_RUN, UPLOAD_NEXUS=$UPLOAD_NEXUS, UPLOAD_PACKAGECLOUD=$UPLOAD_PACKAGECLOUD" "INFO"
 }
 
 ##
@@ -1558,6 +1575,11 @@ main() {
     parse_config
     parse_args "$@"
 
+    if [[ "$DRY_RUN" == true ]]; then
+        log "Dry run enabled: builds and package artifacts will be created, but uploads and publications are disabled." "INFO"
+        NTFY_URL=""
+    fi
+
     # Handle version detection
     if [[ -z "$KERNEL_VERSION" ]]; then
         log "No version specified, detecting latest stable version..."
@@ -1571,7 +1593,11 @@ main() {
     if [[ "${MENUCONFIG:-false}" == true ]]; then
         run_menuconfig
     elif [[ "$PUBLISH_ONLY" == true ]]; then
-        release_to_github "$KERNEL_VERSION"
+        if [[ "$DRY_RUN" == true ]]; then
+            log "Dry run: skipping --publish GitHub release action." "INFO"
+        else
+            release_to_github "$KERNEL_VERSION"
+        fi
     elif [[ "$CLEAN_BUILD" == true ]]; then
         cleanup_artifacts
     else

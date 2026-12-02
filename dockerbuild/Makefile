@@ -20,7 +20,7 @@ BUILDTIME := $(shell command -v sqlite3 >/dev/null 2>&1 && command -v uuidgen >/
 $(shell mkdir -p build release patches ccache; [ -f config.json ] || cp config.json.sample config.json; [ -f .packagecloud ] || touch .packagecloud)
 
 # Phony targets
-.PHONY: help all default vanilla vm build run shell publish clean mrproper stop logs menuconfig check-image
+.PHONY: help all default vanilla vm dry-run cross-dry-run build run shell publish clean mrproper stop logs menuconfig check-image
 
 .DEFAULT_GOAL := default
 
@@ -49,6 +49,17 @@ vanilla: check-image  ## Build vanilla kernel
 vm: check-image  ## Build VM kernel
 	@$(BUILDTIME) start kbuild2 vm
 	@$(DOCKER_COMPOSE) run --rm $(SERVICE) $(ARGS) --vm; \
+	status=$$?; \
+	if [ $$status -eq 0 ]; then \
+	    $(BUILDTIME) stop; \
+	else \
+	    $(BUILDTIME) failed; \
+	    exit $$status; \
+	fi
+
+dry-run: check-image  ## Build native kernels without uploading or publishing
+	@$(BUILDTIME) start kbuild2 dry-run
+	@$(DOCKER_COMPOSE) run --rm $(SERVICE) $(ARGS) --dry-run; \
 	status=$$?; \
 	if [ $$status -eq 0 ]; then \
 	    $(BUILDTIME) stop; \
@@ -127,6 +138,17 @@ check-image:  ## Ensure Docker image is up-to-date with kbuild2.sh
 cross: check-image  ## Build kernel for cross target (e.g. arm64)
 	@$(BUILDTIME) start kbuild2 cross
 	@$(DOCKER_COMPOSE) run --rm $(CROSS_SERVICE) $(ARGS); \
+	status=$$?; \
+	if [ $$status -eq 0 ]; then \
+		$(BUILDTIME) stop; \
+	else \
+		$(BUILDTIME) failed; \
+		exit $$status; \
+	fi
+
+cross-dry-run: check-image  ## Build cross kernel without uploading or publishing
+	@$(BUILDTIME) start kbuild2 cross-dry-run
+	@$(DOCKER_COMPOSE) run --rm $(CROSS_SERVICE) $(ARGS) --dry-run; \
 	status=$$?; \
 	if [ $$status -eq 0 ]; then \
 		$(BUILDTIME) stop; \

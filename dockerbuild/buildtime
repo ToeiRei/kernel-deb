@@ -31,6 +31,11 @@ CREATE TABLE IF NOT EXISTS builds (
     failed    INT DEFAULT 0
 );
 SQL_EOF
+
+    # Upgrade databases created by earlier versions that only had five columns.
+    if ! sqlite3 "$DB" "PRAGMA table_info(builds);" | awk -F'|' '$2 == "failed" { found=1 } END { exit !found }'; then
+        sqlite3 "$DB" "ALTER TABLE builds ADD COLUMN failed INT DEFAULT 0;"
+    fi
 }
 
 
@@ -97,19 +102,13 @@ cmd_stop() {
     local machine_id=$(head -n1 "$ID_FILE")
 
     sqlite3 "$DB" <<SQL
-CREATE TABLE IF NOT EXISTS builds(
-    timestamp INT,
-    machine TEXT,
-    kernel TEXT,
-    variant TEXT,
-    seconds INT
-);
-INSERT INTO builds VALUES(
+INSERT INTO builds (timestamp, machine, kernel, variant, seconds, failed) VALUES (
     $start_time,
     '$machine_id',
     '$kernel',
     '$variant',
-    $duration
+    $duration,
+    0
 );
 SQL
 
