@@ -10,7 +10,7 @@ Debian's solid, but sometimes you need something fresh under the hood.  This rep
 
 I start with the trusty Debian kernel configuration found in `/boot/config-*` and update it for each new kernel with `make olddefconfig` (new options take their defaults). Then `make bindeb-pkg` builds the Debian packages, and a small meta-package (`vanilla-kernel` / `vm-kernel`) pulls in the image and headers and lets your system know a reboot is due.
 
-The kernels are built with clang/LLVM. The kernel image and all modules are signed with the kernel-deb key, so they work with Secure Boot once you enroll that key (see below).
+The kernels are built with Debian's gcc. The kernel image and all modules are signed with the kernel-deb key, so they work with Secure Boot once you enroll that key (see below).
 
 
 ## What's Included?
@@ -46,7 +46,10 @@ Try [Alien](https://sourceforge.net/projects/alien-pkg-convert/) to convert pack
 
 With Secure Boot on, your firmware only boots kernels signed by a key it trusts. Enroll the kernel-deb key once with shim's MOK manager, and every kernel from this repo will boot:
 
-1. Download `kernel-deb-signing.der` from [the certs folder](certs/) or any release.
+1. Download `kernel-deb-signing.der` from [the certs folder](certs/) or any release, and check that its fingerprint matches the one below:
+   ```bash
+   openssl x509 -inform DER -in kernel-deb-signing.der -noout -fingerprint -sha256
+   ```
 2. Import it and choose a one-time password:
    ```bash
    sudo mokutil --import kernel-deb-signing.der
@@ -55,6 +58,18 @@ With Secure Boot on, your firmware only boots kernels signed by a key it trusts.
 4. Check it after booting: `mokutil --test-key kernel-deb-signing.der` should say the key is already enrolled.
 
 Without Secure Boot you don't need to do anything.
+
+**The kernel-deb signing key**
+
+| | |
+|---|---|
+| Subject | `O=kernel-deb, CN=toeirei kernel-deb signing key` |
+| SHA-256 | `6C:43:7A:7F:9E:F1:3E:3C:CE:E4:4B:77:E6:C4:18:45:39:04:8D:6F:F2:8D:ED:49:A4:BC:0A:3F:CE:32:16:93` |
+| SHA-1 (as `mokutil --list-enrolled` shows it) | `F9:3A:39:3E:F0:92:49:37:08:D2:DC:CC:38:97:35:3C:80:B1:46:05` |
+| Valid until | 2036-12-11 |
+
+Every kernel image and module from this repo is signed with this key. If a download's certificate shows a different fingerprint, don't enroll it; please open an issue instead.
+You can check an installed module with `modinfo -F signer <module>`, which should print `toeirei kernel-deb signing key`.
 
 ## Building It Yourself
 

@@ -4,7 +4,7 @@
   "releasedir": "/release",
   "patchdir": "/patches",
   "ccopts": "ccache",
-  "llvm": "1",
+  "llvm": "0",
   "homepage": "https://toeirei.github.io/kernel-deb/",
   "maintainer": "Viktoria Rei Bauer <debian@stargazer.at>",
   "packagecloud_deb": "debian-kernels/buster/debian/trixie",

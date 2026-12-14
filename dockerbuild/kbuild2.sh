@@ -1090,8 +1090,9 @@ pkgcloud_push() {
             log "Uploaded $(basename "$pkg") to $repo"
             return 0
         fi
-        if [[ "$output" == *"Filename has already been taken"* ]]; then
-            log "$(basename "$pkg") already exists in $repo; skipping."
+        # packagecloud: "filename: '<name>' has already been taken" (already uploaded)
+        if [[ "${output,,}" == *"has already been taken"* ]]; then
+            log "$(basename "$pkg") already exists in $repo; skipping." "INFO"
             return 0
         fi
         log "Attempt $attempt to push $(basename "$pkg") to $repo failed: $output" "WARN"
@@ -1113,8 +1114,20 @@ upload_release() {
     stage=$(mktemp -d)
     stage_release_debs "$stage"
 
-    local debs=()
-    mapfile -d '' -t debs < <(find_debs "$stage")
+    local found=() debs=() name
+    local -A seen=()
+    mapfile -d '' -t found < <(find_debs "$stage" | sort -z)
+    # Some packages (linux-libc-dev) are built by every flavor under the same
+    # name; the repo takes one file per name, so upload each name once.
+    for pkg in "${found[@]}"; do
+        name=$(basename "$pkg")
+        if [[ -n "${seen[$name]:-}" ]]; then
+            log "${name} is in more than one flavor's zip; uploading it once." "INFO"
+            continue
+        fi
+        seen[$name]=1
+        debs+=("$pkg")
+    done
     log "Uploading ${#debs[@]} packages for ${KERNEL_VERSION}" "INFO"
 
     for pkg in "${debs[@]}"; do
@@ -1158,13 +1171,15 @@ publish_release() {
     local email="${MAINTAINER##*<}"
     git config --global user.email "${email%>}"
 
-    # Only the configs (and the public cert); never sweep up anything else.
-    git add kernel-configs/
-    [[ -f "$PUBLIC_CERT" ]] && git add "$PUBLIC_CERT"
-    if git diff --cached --quiet; then
+    # Only the configs (and the public cert); anything else that happens to be
+    # staged stays staged and out of the release commit.
+    local paths=(kernel-configs/)
+    [[ -f "$PUBLIC_CERT" ]] && paths+=("$PUBLIC_CERT")
+    git add -- "${paths[@]}"
+    if git diff --cached --quiet -- "${paths[@]}"; then
         log "No config changes to commit"
     else
-        git commit -m "$version" || fatal "git commit failed"
+        git commit -m "$version" -- "${paths[@]}" || fatal "git commit failed"
     fi
     if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
         log "Tag '$version' already exists." "WARN"
@@ -1186,6 +1201,7 @@ publish_release() {
         [[ -f "${RELEASEDIR}/config_changes-rt-${version}-enriched.md" ]] && echo "- rt-kernel: real-time configuration"
         echo ""
         echo "Kernel image and modules are signed with the kernel-deb key; for Secure Boot, enroll \`$(basename "$PUBLIC_CERT")\` with mokutil (see README)."
+        echo "Key fingerprint (SHA-256): \`$(openssl x509 -in "$SIGNING_CERT" -noout -fingerprint -sha256 | cut -d= -f2)\`"
         echo "Source code is included as a ZIP archive (quilt format)."
         echo "Built with a mildly cursed Bash script."
         for variant in vanilla vm rt; do
