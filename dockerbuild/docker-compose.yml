@@ -5,6 +5,7 @@ x-common-volumes: &common-volumes
   - ../kernel-configs:/config:z
   - ./release:/release:z
   - ./patches:/patches:z
+  - ./keys:/keys:ro,z
   - ./config.json:/usr/local/bin/config.json:z
   - ..:/gitrepo:z
   - ./.packagecloud:/root/.packagecloud:z
@@ -12,54 +13,53 @@ x-common-volumes: &common-volumes
 x-native-build: &native-build
   context: .
   args:
-    TARGET_ARCH: ${TARGET_ARCH:-x86_64}
-    CROSS_COMPILE_PREFIX: ${CROSS_COMPILE_PREFIX:-}
+    TARGET_ARCH: x86_64
+    CROSS_COMPILE_PREFIX: ""
+    USE_LOCAL_MIRROR: ${USE_LOCAL_MIRROR:-false}
+    IMAGE_HASH: ${IMAGE_HASH:-unknown}
 
 x-cross-build: &cross-build
   context: .
   args:
     TARGET_ARCH: ${CROSS_TARGET_ARCH:-arm64}
     CROSS_COMPILE_PREFIX: ${CROSS_COMPILE_PREFIX:-aarch64-linux-gnu-}
+    USE_LOCAL_MIRROR: ${USE_LOCAL_MIRROR:-false}
+    IMAGE_HASH: ${IMAGE_HASH:-unknown}
+
+x-common: &common
+  volumes: *common-volumes
+  stdin_open: true
+  tty: true
 
 services:
   kernel-builder:
+    <<: *common
     build: *native-build
-    container_name: kernel-builder
-    volumes: *common-volumes
+    image: kernel-deb-builder:latest
     environment:
       - TZ=Europe/Vienna
-      - ARCH=${TARGET_ARCH:-x86_64}
-      - CROSS_COMPILE=${CROSS_COMPILE_PREFIX:-}
-    stdin_open: true
-    tty: true
+      - ARCH=x86_64
+      - CROSS_COMPILE=
 
   shell:
-    build: *native-build
-    container_name: shell
-    volumes: *common-volumes
+    <<: *common
+    image: kernel-deb-builder:latest
     environment:
       - TZ=Europe/Vienna
-    stdin_open: true
-    tty: true
     entrypoint: /bin/bash
 
   kernel-builder-cross:
+    <<: *common
     build: *cross-build
-    container_name: kernel-builder-cross
-    volumes: *common-volumes
+    image: kernel-deb-builder-cross:latest
     environment:
       - TZ=Europe/Vienna
       - ARCH=${CROSS_TARGET_ARCH:-arm64}
       - CROSS_COMPILE=${CROSS_COMPILE_PREFIX:-aarch64-linux-gnu-}
-    stdin_open: true
-    tty: true
 
   shell-cross:
-    build: *cross-build
-    container_name: cross-shell
-    volumes: *common-volumes
+    <<: *common
+    image: kernel-deb-builder-cross:latest
     environment:
       - TZ=Europe/Vienna
-    stdin_open: true
-    tty: true
     entrypoint: /bin/bash
