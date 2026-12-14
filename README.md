@@ -8,9 +8,9 @@ Debian's solid, but sometimes you need something fresh under the hood.  This rep
 
 ## How It Works
 
-I start with the trusty Debian kernel configuration found in `/boot/config-*` and use `make oldconfig` with default values.  Then `make deb-pkg` handles packaging for a seamless install.
+I start with the trusty Debian kernel configuration found in `/boot/config-*` and update it for each new kernel with `make olddefconfig` (new options take their defaults). Then `make bindeb-pkg` builds the Debian packages, and a small meta-package (`vanilla-kernel` / `vm-kernel`) pulls in the image and headers and lets your system know a reboot is due.
 
-**Important:** These kernels are *not* signed (disabled signing options). 
+The kernels are built with clang/LLVM. The kernel image and all modules are signed with the kernel-deb key, so they work with Secure Boot once you enroll that key (see below).
 
 
 ## What's Included?
@@ -41,6 +41,34 @@ I start with the trusty Debian kernel configuration found in `/boot/config-*` an
 **Non-Debian Packages:**
 
 Try [Alien](https://sourceforge.net/projects/alien-pkg-convert/) to convert packages.
+
+## Secure Boot
+
+With Secure Boot on, your firmware only boots kernels signed by a key it trusts. Enroll the kernel-deb key once with shim's MOK manager, and every kernel from this repo will boot:
+
+1. Download `kernel-deb-signing.der` from [the certs folder](certs/) or any release.
+2. Import it and choose a one-time password:
+   ```bash
+   sudo mokutil --import kernel-deb-signing.der
+   ```
+3. Reboot. The blue MOK manager screen appears: choose *Enroll MOK*, confirm and enter that password.
+4. Check it after booting: `mokutil --test-key kernel-deb-signing.der` should say the key is already enrolled.
+
+Without Secure Boot you don't need to do anything.
+
+## Building It Yourself
+
+Everything runs in Docker, from `dockerbuild/`:
+
+```bash
+make keygen    # one time: creates the signing key (back up dockerbuild/keys/!)
+make           # build the vanilla + vm kernels into dockerbuild/release/
+make upload    # push the last build to packagecloud
+make publish   # commit the refreshed configs, tag, and create the GitHub release
+make help      # everything else (doctor, bundle, prune, menuconfig, ...)
+```
+
+To build on another machine, `make bundle` packs the folder, including the secrets and the signing key, into a single tarball. Unpack it there and run `make doctor`.
 
 
 
