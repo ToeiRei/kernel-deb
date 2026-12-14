@@ -4,3 +4,6 @@ dockerbuild/build
 dockerbuild/config.json
 dockerbuild/.packagecloud
 dockerbuild/ccache
+dockerbuild/keys/
+*.bundle.tar.gz
+dockerbuild/local.mk
