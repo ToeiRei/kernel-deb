@@ -32,6 +32,8 @@ USE_VM=false
 ADD_PATCHES=false
 UPLOAD_NEXUS=false
 ALLOW_UNSIGNED=false
+FORCE_REBUILD=false
+EXIT_SKIPPED=3   # build skipped on purpose (already built); the Makefile treats it as "nothing to do"
 PRUNE_KEEP=2
 KERNEL_VERSION=""
 SUFFIX=""
@@ -232,6 +234,7 @@ parse_args() {
                 PRUNE_KEEP="$1" ;;
             --nexus) UPLOAD_NEXUS=true ;;
             --allow-unsigned) ALLOW_UNSIGNED=true ;;
+            --force) FORCE_REBUILD=true ;;
             --arch)
                 shift; [[ $# -gt 0 ]] || fatal "--arch requires an argument"
                 ARCH="$1" ;;
@@ -270,6 +273,7 @@ Build options:
   --arch <arch>            Target architecture (x86_64, arm64)
   --cross-compile <prefix> Cross toolchain prefix (e.g. aarch64-linux-gnu-)
   --suffix <str>           Local version suffix (default: ${DEFAULT_SUFFIX})
+  --force                  Rebuild without asking, even if this version is already in the release dir
 
 Upload/publish options:
   --nexus                  Also upload to Nexus
@@ -1271,15 +1275,53 @@ Options: LLVM=$USE_LLVM LTO=$USE_LTO RT=$USE_RT VM=$USE_VM PATCHES=$ADD_PATCHES"
 
 on_exit() {
     local exit_code=$?
-    if [[ $exit_code -ne 0 && "$MODE" == "build" ]]; then
+    if [[ $exit_code -ne 0 && $exit_code -ne $EXIT_SKIPPED && "$MODE" == "build" ]]; then
         log "Build failed with exit code $exit_code. Cleaning up..." "ERROR"
         cleanup_artifacts || true
     fi
     exit $exit_code
 }
 
+##
+# Asks before rebuilding a version whose release zip already exists.
+# No terminal (or no answer): skip. --force: rebuild without asking.
+##
+confirm_rebuild() {
+    local zip
+    zip="$(flavor)-kernel_${KERNEL_VERSION}_$(deb_arch)_$(suffix).zip"
+    [[ -f "${RELEASEDIR}/${zip}" ]] || return 0
+    if [[ "$FORCE_REBUILD" == true ]]; then
+        log "${zip} already exists; rebuilding anyway (--force)." "INFO"
+        return 0
+    fi
+
+    local built
+    built=$(date -r "${RELEASEDIR}/${zip}" '+%F %H:%M')
+    cat <<EOF
+
+  ~*~ Ho ho hold on! ~*~
+  The $(flavor) kernel ${KERNEL_VERSION} is already sitting under the tree:
+      ${zip}  (wrapped ${built})
+  Building it again replaces that zip.
+
+EOF
+    if [[ ! -t 0 ]]; then
+        log "No terminal to ask; skipping the $(flavor) ${KERNEL_VERSION} rebuild (use --force to rebuild)." "INFO"
+        exit "$EXIT_SKIPPED"
+    fi
+    local answer=""
+    read -r -t 120 -p "  Unwrap it again and rebuild? [y/N] " answer || true
+    echo
+    if [[ ! "$answer" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+        log "Keeping the existing $(flavor) ${KERNEL_VERSION} build. Nothing to do." "INFO"
+        exit "$EXIT_SKIPPED"
+    fi
+    log "Rebuilding $(flavor) ${KERNEL_VERSION} as requested." "INFO"
+}
+
 run_build() {
     ensure_build_version
+    confirm_rebuild
     mkdir -p "$BUILDPATH" "$RELEASEDIR"
     log_environment
     command -v ccache >/dev/null && ccache -z >/dev/null

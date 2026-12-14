@@ -183,6 +183,13 @@ cmd_ls() {
     (( found )) || echo "No active builds"
 }
 
+# Drops a running build without recording it (kbuild2 skipped an existing build).
+cmd_cancel() {
+    [[ $# -ge 1 ]] || { fail "Usage: $0 cancel <variant>"; exit 1; }
+    rm -f "$(state_file "$1")"
+    info "Build '$1' skipped; nothing recorded"
+}
+
 cmd_cleanup() {
     local f found=0
     for f in "${STATE_DIR}"/buildtime_*.state /tmp/buildtime_*.tmp; do
@@ -244,6 +251,7 @@ Usage: $0 <command> [args]
   stats                        Per machine and variant: runs, failures, times, ccache hit rate, trend
   hist [n]                     Last n builds (default 15)
   id                           This machine's fingerprint
+  cancel <variant>             Drop a running build without recording it
   cleanup                      Remove stale state files
 
 Database: $DB
@@ -259,6 +267,7 @@ case "${1:-}" in
     stats)   cmd_stats ;;
     hist)    shift; cmd_hist "$@" ;;
     id)      cmd_id ;;
+    cancel)  shift; cmd_cancel "$@" ;;
     cleanup) cmd_cleanup ;;
     help|"") cmd_help ;;
     *)       fail "Unknown command: $1"; exit 1 ;;

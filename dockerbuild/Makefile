@@ -1,5 +1,5 @@
 # kernel-deb
-#   make            build vanilla + vm (nothing leaves this machine)
+#   make            build vanilla + vm (nothing leaves this machine; asks before rebuilding, FORCE=1 to skip asking)
 #   make upload     push the last build to packagecloud   (V=x.y.z for another version, NEXUS=1 for Nexus too)
 #   make publish    commit configs, tag and create the GitHub release
 #   make release    all three in a row
@@ -23,8 +23,10 @@ PARENT_DIR := $(abspath ../..)
 V ?=
 BUILD_ARGS ?=
 NEXUS ?=
+FORCE ?=
 KEEP ?= 2
 UPLOAD_ARGS = $(if $(NEXUS),--nexus)
+FORCE_ARGS = $(if $(FORCE),--force)
 
 # Rebuild the image whenever anything it is built from changes
 export IMAGE_HASH := $(shell cat Dockerfile docker-compose.yml kbuild2.sh test_enrich_diff.sh | sha256sum | cut -c1-16)
@@ -35,11 +37,14 @@ BUILDTIME := $(shell command -v sqlite3 >/dev/null 2>&1 && command -v uuidgen >/
 # Bind-mount sources must exist, otherwise Docker creates them as root-owned directories
 $(shell mkdir -p build release patches ccache keys; [ -f config.json ] || cp config.json.sample config.json; [ -f .packagecloud ] || touch .packagecloud)
 
-# Runs $(2) and records its time under variant $(1); $(3) is the build record buildtime reads
+# Runs $(2) and records its time under variant $(1); $(3) is the build record buildtime reads.
+# Exit code 3 means kbuild2 skipped an already-built version: not timed, not an error.
 define timed
 	@$(BUILDTIME) start $(1)
 	@$(2); status=$$?; \
-	if [ $$status -eq 0 ]; then $(BUILDTIME) stop $(1) $(3); else $(BUILDTIME) failed $(1) $(3); exit $$status; fi
+	if [ $$status -eq 0 ]; then $(BUILDTIME) stop $(1) $(3); \
+	elif [ $$status -eq 3 ]; then $(BUILDTIME) cancel $(1); \
+	else $(BUILDTIME) failed $(1) $(3); exit $$status; fi
 endef
 
 # Builds share build/ and release/: never run them in parallel
@@ -50,7 +55,7 @@ endef
 
 ##@ Everyday
 
-default: vanilla vm  ## Build vanilla + vm kernels (no uploads)
+default: vanilla vm  ## Build vanilla + vm kernels (no uploads; FORCE=1 rebuilds without asking)
 
 upload: check-image  ## Push a built version to packagecloud (V=x.y.z, default: last build; NEXUS=1 adds Nexus)
 	$(DOCKER_COMPOSE) run --rm $(SERVICE) --upload $(UPLOAD_ARGS) $(V)
@@ -66,13 +71,13 @@ release:  ## Build, upload and publish in one go
 ##@ Single builds
 
 vanilla: check-image  ## Build the vanilla kernel (V=x.y.z, BUILD_ARGS=...)
-	$(call timed,vanilla,$(DOCKER_COMPOSE) run --rm $(SERVICE) $(V) $(BUILD_ARGS),release/.last-build-vanilla-x86_64)
+	$(call timed,vanilla,$(DOCKER_COMPOSE) run --rm $(SERVICE) $(V) $(FORCE_ARGS) $(BUILD_ARGS),release/.last-build-vanilla-x86_64)
 
 vm: check-image  ## Build the VM kernel
-	$(call timed,vm,$(DOCKER_COMPOSE) run --rm $(SERVICE) $(V) --vm $(BUILD_ARGS),release/.last-build-vm-x86_64)
+	$(call timed,vm,$(DOCKER_COMPOSE) run --rm $(SERVICE) $(V) --vm $(FORCE_ARGS) $(BUILD_ARGS),release/.last-build-vm-x86_64)
 
 cross: check-cross-image  ## Build for the cross target (arm64)
-	$(call timed,cross,$(DOCKER_COMPOSE) run --rm $(CROSS_SERVICE) $(V) $(BUILD_ARGS),release/.last-build-vanilla-arm64)
+	$(call timed,cross,$(DOCKER_COMPOSE) run --rm $(CROSS_SERVICE) $(V) $(FORCE_ARGS) $(BUILD_ARGS),release/.last-build-vanilla-arm64)
 
 menuconfig: check-image  ## Edit a config (BUILD_ARGS=--vm for the VM config)
 	$(DOCKER_COMPOSE) run --rm $(SERVICE) --menuconfig $(V) $(BUILD_ARGS)

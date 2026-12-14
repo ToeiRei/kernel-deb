@@ -42,7 +42,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       bc kmod cpio flex libncurses-dev libelf-dev libssl-dev libdw-dev openssl \
       dwarves bison cmake bash libzstd-dev libxxhash-dev rsync file \
       debhelper git ruby ruby-dev rubygems perl-base equivs zip unzip python3 \
-      sbsigntool minisign && \
+      sbsigntool minisign tzdata && \
     rm -rf /var/lib/apt/lists/*
 
 # Cross toolchain for non-native targets
