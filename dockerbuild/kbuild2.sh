@@ -1,363 +1,281 @@
 #!/usr/bin/env bash
+# kbuild2 - builds upstream Linux kernels as Debian packages (runs inside the kernel-deb container).
+#
+# Modes:   (default) build    build one flavor, leave zips + a build record in $RELEASEDIR
+#          --upload           push the debs of a built version to packagecloud (and Nexus with --nexus)
+#          --publish          commit configs, tag and create the GitHub release for a built version
+#          --menuconfig       interactive config editing
+#          --clean            remove build leftovers
 set -euo pipefail
 IFS=$'\n\t'
 
-# --- Trap Handler for Error Cleanup ---
-# Ensures cleanup happens on exit, error, interrupt, or termination
-cleanup_on_error() {
-    local exit_code=$?
-    if [[ $exit_code -ne 0 ]]; then
-        log "Build failed with exit code $exit_code. Cleaning up..." "ERROR"
-        cleanup_artifacts || true
-    fi
-    exit $exit_code
-}
-trap cleanup_on_error EXIT ERR INT TERM
-
-# --- Global Variables ---
-
-# Path to the configuration file, assumed to be in the same directory as the script.
+# --- Paths and constants ---
 CONFIG_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/config.json"
-
-# --- Required Tools ---
-REQUIRED_TOOLS=(curl tar zip sha256sum)
-# Some tools are only needed for certain steps, but check all for safety
-OPTIONAL_TOOLS=(jq gh equivs-build dpkg-source package_cloud)
-
-check_required_tools() {
-    local missing=()
-    for tool in "${REQUIRED_TOOLS[@]}"; do
-        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-    done
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        echo "[FATAL] Missing required tools: ${missing[*]}" >&2
-        exit 1
-    fi
-}
-
-check_optional_tools() {
-    local missing=()
-    for tool in "${OPTIONAL_TOOLS[@]}"; do
-        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
-    done
-    if [[ ${#missing[@]} -gt 0 ]]; then
-        echo "[WARN] Missing optional tools: ${missing[*]} (some features may not work)" >&2
-    fi
-}
-# The name of the script itself, used for logging and messages.
 SCRIPT_NAME="$(basename "$0")"
+KEYS_DIR="${KEYS_DIR:-/keys}"
+SIGNING_KEY="${KEYS_DIR}/signing_key.pem"
+SIGNING_CERT="${KEYS_DIR}/signing_cert.pem"
+GITREPO="${GITREPO:-/gitrepo}"
+PUBLIC_CERT="certs/kernel-deb-signing.der"   # relative to $GITREPO
+DEFAULT_SUFFIX="toeirei"
+THROWAWAY_KEY="certs/signing_key.pem"        # kernel default: generated per build
 
-# --- Build Flags (initialized to default values) ---
+REQUIRED_TOOLS=(curl tar zip unzip sha256sum jq make)
 
-# Set to 'true' to use the LLVM/Clang toolchain for building the kernel.
+# --- Options (set by parse_args / parse_config) ---
+MODE="build"
 USE_LLVM=false
-# Set to 'true' to build a kernel with real-time (PREEMPT_RT) patches and configuration.
+FORCE_GCC=false
+USE_LTO=false
 USE_RT=false
-# Set to 'true' to build a minimal kernel suitable for virtual machines.
 USE_VM=false
-# Set to 'true' to apply custom patches from the configured patch directory.
 ADD_PATCHES=false
-# Set to 'true' to upload the final Debian packages to a Packagecloud repository.
-UPLOAD_PACKAGECLOUD=false
-# Set to 'true' to upload the final Debian packages to a Nexus repository.
 UPLOAD_NEXUS=false
-# Set to 'true' to only perform the GitHub release step, skipping the build.
-PUBLISH_ONLY=false
-# Set to 'true' to perform the build and packaging steps without publishing or uploading.
-DRY_RUN=false
-# Set to 'true' to run an interactive 'make menuconfig' session.
-MENUCONFIG=false
-# Holds the target kernel version (e.g., "6.9.3"). If empty, the script auto-detects the latest.
+ALLOW_UNSIGNED=false
+PRUNE_KEEP=2
 KERNEL_VERSION=""
-# URL for ntfy.sh push notifications.
-NTFY_URL=""
-# Set to 'true' to clean up build artifacts instead of running a build.
-CLEAN_BUILD=false
-# A custom suffix to append to the kernel's local version string.
 SUFFIX=""
+NTFY_URL=""
+SIGNED="no"
 
-# --- Cross-Compilation Variables ---
-
-# Target architecture for the kernel build (e.g., x86_64, arm64). Defaults to x86_64.
 ARCH="${ARCH:-x86_64}"
-# The prefix for the cross-compilation toolchain (e.g., 'aarch64-linux-gnu-').
-# If this is empty, the script performs a native build.
 CROSS_COMPILE="${CROSS_COMPILE:-}"
 
-# --- Logging Configuration ---
+# --- Logging ---
+declare -A LOG_LEVELS=([DEBUG]=0 [INFO]=1 [WARN]=2 [ERROR]=3 [FATAL]=4)
+DEFAULT_NOTIFY_LEVEL=${DEFAULT_NOTIFY_LEVEL:-2} # WARN and above go to ntfy
 
-# Define numerical values for log levels. Lower numbers are less severe.
-declare -A LOG_LEVELS=(
-    [DEBUG]=0
-    [INFO]=1
-    [WARN]=2
-    [ERROR]=3
-    [FATAL]=4
-)
+log() {
+    local message="$1"
+    local level="${2:-DEBUG}"
+    local level_value=${LOG_LEVELS[$level]:-0}
+    echo "[$level] $message"
+    if [[ -n "$NTFY_URL" && $level_value -ge $DEFAULT_NOTIFY_LEVEL ]]; then
+        curl --max-time 10 -sL -H "Title: ${SCRIPT_NAME:-kbuild2}" -d "$message" "$NTFY_URL" >/dev/null || true
+    fi
+}
 
-# Set a threshold to only send ntfy notifications for messages at or above this level.
-DEFAULT_NOTIFY_LEVEL=${DEFAULT_NOTIFY_LEVEL:-2} # Default to WARN
-
-# --- Utility Functions ---
-
-##
-# Prints a fatal error message to stderr, logs it, and exits the script with an error code.
-# @param $* The error message to display.
-##
 fatal() {
-    echo "[FATAL] $*" >&2
-    log "$*" "FATAL"
+    log "$*" "FATAL" >&2
     exit 1
 }
 
-##
-# Logs a message to stdout and optionally sends a notification via ntfy.
-# @param $1 The message to log.
-# @param $2 The log level (DEBUG, INFO, WARN, ERROR). Defaults to DEBUG.
-##
-log() {
-    local message="$1"
-    local level="${2:-DEBUG}"  # Default to DEBUG if no level is provided
-    local level_value=${LOG_LEVELS[$level]:-0}
-    
-    # Print log message to stdout with a level prefix
-    echo "[$level] $message"
-    
-    # Only send an ntfy notification if the level meets or exceeds DEFAULT_NOTIFY_LEVEL
-    if [[ -n "$NTFY_URL" && $level_value -ge $DEFAULT_NOTIFY_LEVEL ]]; then
-        curl --max-time 10 -sL -H "Title: ${SCRIPT_NAME:-Script}" -d "$message" "$NTFY_URL" >/dev/null || true
+is_true() {
+    case "${1,,}" in
+        1|true|yes|on) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+check_required_tools() {
+    local missing=() tool
+    for tool in "${REQUIRED_TOOLS[@]}"; do
+        command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+    done
+    [[ ${#missing[@]} -eq 0 ]] || fatal "Missing required tools: ${missing[*]}"
+}
+
+# --- Small helpers used everywhere ---
+
+# Debian architecture for the kernel ARCH.
+deb_arch() {
+    case "$ARCH" in
+        x86_64) echo "amd64" ;;
+        arm64)  echo "arm64" ;;
+        *) fatal "Cannot determine Debian architecture for ARCH=${ARCH}" ;;
+    esac
+}
+
+# Build flavor: rt wins over vm, vm over vanilla.
+flavor() {
+    if [[ "$USE_RT" == true ]]; then echo "rt"
+    elif [[ "$USE_VM" == true ]]; then echo "vm"
+    else echo "vanilla"
     fi
 }
 
-# --- Core Functions ---
+suffix() { echo "${SUFFIX:-$DEFAULT_SUFFIX}"; }
 
-##
-# Loads configuration settings from 'config.json'.
-# If the file doesn't exist, it falls back to using environment variables,
-# which is useful for CI/CD environments.
-##
-parse_config() {
-    if [[ -f "$CONFIG_FILE" ]]; then
-        command -v jq >/dev/null || fatal "jq is required but not found in PATH (needed for config.json parsing)"
-        # Validate JSON syntax before parsing
-        if ! jq empty "$CONFIG_FILE" 2>/dev/null; then
-            fatal "Invalid JSON in $CONFIG_FILE"
-        fi
-        BUILDPATH=$(jq -r '.buildpath // empty' "$CONFIG_FILE")
-        CONFIGDIR=$(jq -r '.configdir // empty' "$CONFIG_FILE")
-        RELEASEDIR=$(jq -r '.releasedir // empty' "$CONFIG_FILE")
-        PATCHDIR=$(jq -r '.patchdir // empty' "$CONFIG_FILE")
-        CCOPTS=$(jq -r '.ccopts // empty' "$CONFIG_FILE")
-        HOMEPAGE=$(jq -r '.homepage // empty' "$CONFIG_FILE")
-        MAINTAINER=$(jq -r '.maintainer // empty' "$CONFIG_FILE")
-        CURL_OPTS=$(jq -r '.curl_opts // "-sL"' "$CONFIG_FILE")
-        PACKAGECLOUD_DEB=$(jq -r '.packagecloud_deb // empty' "$CONFIG_FILE")
-        PACKAGECLOUD_DEB2=$(jq -r '.packagecloud_deb2 // empty' "$CONFIG_FILE")
-        NEXUS_USER=$(jq -r '.nexus_user // empty' "$CONFIG_FILE")
-        NEXUS_PW=$(jq -r '.nexus_pass // empty' "$CONFIG_FILE")
-        NEXUS_REPO=$(jq -r '.nexus_repo // empty' "$CONFIG_FILE")
-        NTFY_URL=$(jq -r '.ntfy_url // empty' "$CONFIG_FILE")
-        LLVM=$(jq -r '.llvm // false' "$CONFIG_FILE")
-        LD=$(jq -r '.ld // empty' "$CONFIG_FILE")
-        GH_TOKEN=$(jq -r '.gh_token // empty' "$CONFIG_FILE")
+# Baseline config for the current flavor/arch (arch-specific preferred).
+baseline_config() {
+    local arch_cfg
+    arch_cfg="${CONFIGDIR}/$(flavor)-${ARCH}.config"
+    local generic_cfg
+    generic_cfg="${CONFIGDIR}/$(flavor).config"
+    if [[ -f "$arch_cfg" ]]; then
+        echo "$arch_cfg"
+    elif [[ -z "$CROSS_COMPILE" && -f "$generic_cfg" ]]; then
+        echo "$generic_cfg"
+    fi
+}
+
+# All make variables for this build, one per line. Used for olddefconfig,
+# menuconfig, the build and packaging, so every step sees the same toolchain.
+make_args() {
+    local wrapper="" word cc
+    # ccopts is a compiler *wrapper* (e.g. "ccache"); older configs said "ccache gcc",
+    # so drop any compiler names and choose the compiler here.
+    local IFS=' '
+    for word in ${CCOPTS:-}; do
+        case "$word" in gcc|clang|gcc-*|clang-*) ;; *) wrapper+="${wrapper:+ }$word" ;; esac
+    done
+
+    echo "ARCH=${ARCH}"
+    echo "CROSS_COMPILE=${CROSS_COMPILE}"
+    echo "LOCALVERSION=-$(suffix)"
+    if [[ "$USE_LLVM" == true ]]; then
+        local v="${LLVM_VERSION:+-${LLVM_VERSION}}"
+        echo "LLVM=${v:-1}"
+        echo "CC=${wrapper:+$wrapper }clang${v}"
+        echo "HOSTCC=${wrapper:+$wrapper }clang${v}"
     else
-        echo "[WARN] $CONFIG_FILE not found, using environment variables (CI mode)"
-
-        BUILDPATH="${BUILDPATH:-/build}"
-        CONFIGDIR="${CONFIGDIR:-/config}"
-        RELEASEDIR="${RELEASEDIR:-/release}"
-        PATCHDIR="${PATCHDIR:-/patches}"
-        CCOPTS="${CCOPTS:-}"
-        HOMEPAGE="${HOMEPAGE:-https://example.com}"
-        MAINTAINER="${MAINTAINER:-GitHub Actions <gh@actions.local>}"
-        CURL_OPTS="${CURL_OPTS:--sL}"
-        PACKAGECLOUD_DEB="${PACKAGECLOUD_DEB:-}"
-        PACKAGECLOUD_DEB2="${PACKAGECLOUD_DEB2:-}"
-        NEXUS_USER="${NEXUS_USER:-}"
-        NEXUS_PW="${NEXUS_PW:-}"
-        NEXUS_REPO="${NEXUS_REPO:-}"
-        NTFY_URL="${NTFY_URL:-}"
-        LLVM="${LLVM:-false}"
-        LD="${LD:-}"
-        GH_TOKEN="${GH_TOKEN:-}"
+        cc="gcc"
+        echo "CC=${wrapper:+$wrapper }${CROSS_COMPILE}${cc}"
+        echo "HOSTCC=${wrapper:+$wrapper }${cc}"
+        if [[ -n "${LD:-}" ]]; then
+            if command -v "$LD" >/dev/null 2>&1; then
+                echo "LD=${LD}"
+            else
+                log "Requested linker '${LD}' not found; using the default" "WARN"
+            fi
+        fi
     fi
 }
 
-##
-# Detects the latest stable kernel version by fetching release data from kernel.org.
-# It intelligently filters for 'mainline' or 'stable' releases that are not
-# release candidates (i.e., do not contain '-rc').
-##
+# Runs make in $SOURCEDIR with the shared arguments plus the given targets.
+kmake() {
+    local args
+    mapfile -t args < <(make_args)
+    make -C "$SOURCEDIR" -j"$(nproc)" "${args[@]}" "$@"
+}
+
+# --- Configuration ---
+
+parse_config() {
+    [[ -f "$CONFIG_FILE" ]] || fatal "$CONFIG_FILE not found (copy config.json.sample and fill it in)"
+    jq empty "$CONFIG_FILE" 2>/dev/null || fatal "Invalid JSON in $CONFIG_FILE"
+
+    cfg() { jq -r --arg k "$1" '.[$k] // empty | tostring' "$CONFIG_FILE"; }
+    BUILDPATH=$(cfg buildpath);   BUILDPATH="${BUILDPATH:-/build}"
+    CONFIGDIR=$(cfg configdir);   CONFIGDIR="${CONFIGDIR:-/config}"
+    RELEASEDIR=$(cfg releasedir); RELEASEDIR="${RELEASEDIR:-/release}"
+    PATCHDIR=$(cfg patchdir);     PATCHDIR="${PATCHDIR:-/patches}"
+    CCOPTS=$(cfg ccopts)
+    HOMEPAGE=$(cfg homepage)
+    MAINTAINER=$(cfg maintainer)
+    CURL_OPTS=$(cfg curl_opts);   CURL_OPTS="${CURL_OPTS:--sL}"
+    PACKAGECLOUD_DEB=$(cfg packagecloud_deb)
+    PACKAGECLOUD_DEB2=$(cfg packagecloud_deb2)
+    NEXUS_USER=$(cfg nexus_user)
+    NEXUS_PW=$(cfg nexus_pass)
+    NEXUS_REPO=$(cfg nexus_repo)
+    NTFY_URL=$(cfg ntfy_url)
+    LD=$(cfg ld)
+    GH_TOKEN=$(cfg gh_token)
+    is_true "$(cfg llvm)" && USE_LLVM=true
+
+    local ccache_size
+    ccache_size=$(cfg ccache_size)
+    export CCACHE_MAXSIZE="${ccache_size:-25G}"
+}
+
 detect_latest_kernel() {
-    # Get releases JSON quietly, with a 30-second timeout
-    local releases_json
+    local releases_json version
     releases_json=$(curl --max-time 30 ${CURL_OPTS:- -sL} https://www.kernel.org/releases.json) || {
         echo "Failed to fetch releases from kernel.org" >&2
         return 1
     }
-
-    # Extract version with proper error handling
-    local version
-    #version=$(echo "$releases_json" | \
-    #         jq -r '.releases[] | select(.moniker == "stable" and (.iseol == false or .iseol == null)) | .version' | \
-    #         sort -V | tail -n1 | sed 's/^v//' 2>/dev/null)
-
     version=$(echo "$releases_json" | \
         jq -r '.releases[] | select((.moniker == "mainline" or .moniker == "stable") and (.iseol == false or .iseol == null) and (.version | test("-rc") | not)) | .version' | \
-        sort -V | tail -n1 | sed 's/^v//' 2>/dev/null)
-
-    # Validate version format
+        sort -V | tail -n1 | sed 's/^v//')
     if [[ ! "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
         echo "Invalid version format detected" >&2
         return 1
     fi
-
     echo "$version"
 }
 
-##
-# Parses command-line arguments and sets the corresponding global flags and variables.
-# Handles options like --llvm, --rt, --arch, etc.
-##
+# Version for build/menuconfig: the one given, else the latest stable from kernel.org.
+ensure_build_version() {
+    if [[ -z "$KERNEL_VERSION" ]]; then
+        log "No version specified, detecting the latest stable version..."
+        KERNEL_VERSION=$(detect_latest_kernel) || fatal "Could not determine the latest kernel version"
+        log "Detected latest stable version: $KERNEL_VERSION"
+    fi
+}
+
+# Version for --upload/--publish: the one given, else the last one built here.
+resolve_built_version() {
+    if [[ -z "$KERNEL_VERSION" ]]; then
+        [[ -f "$RELEASEDIR/.last-version" ]] || fatal "No version given and no $RELEASEDIR/.last-version; build first or pass a version"
+        KERNEL_VERSION=$(<"$RELEASEDIR/.last-version")
+        log "Using last built version: $KERNEL_VERSION" "INFO"
+    fi
+}
+
 parse_args() {
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --llvm) USE_LLVM=true ;;
+            --gcc) FORCE_GCC=true ;;
+            --lto) USE_LTO=true ;;
             --rt) USE_RT=true ;;
             --vm) USE_VM=true ;;
             --add-patches) ADD_PATCHES=true ;;
-            --upload-nexus) UPLOAD_NEXUS=true ;;
-            --upload-pkgcloud|--upload-packagecloud) UPLOAD_PACKAGECLOUD=true ;;
-            --publish) PUBLISH_ONLY=true ;;
-            --dry-run) DRY_RUN=true ;;
-	    --menuconfig) MENUCONFIG=true ;;
+            --upload) MODE="upload" ;;
+            --publish) MODE="publish" ;;
+            --menuconfig) MODE="menuconfig" ;;
+            --clean|--cleanup) MODE="clean" ;;
+            --prune) MODE="prune" ;;
+            --keep)
+                shift; [[ "${1:-}" =~ ^[0-9]+$ ]] || fatal "--keep requires a number"
+                PRUNE_KEEP="$1" ;;
+            --nexus) UPLOAD_NEXUS=true ;;
+            --allow-unsigned) ALLOW_UNSIGNED=true ;;
             --arch)
-                shift
-                [[ $# -eq 0 ]] && fatal "--arch requires an argument"
-                ARCH="$1"
-                ;;
+                shift; [[ $# -gt 0 ]] || fatal "--arch requires an argument"
+                ARCH="$1" ;;
             --cross-compile)
-                shift
-                [[ $# -eq 0 ]] && fatal "--cross-compile requires an argument"
-                CROSS_COMPILE="$1"
-                ;;
+                shift; [[ $# -gt 0 ]] || fatal "--cross-compile requires an argument"
+                CROSS_COMPILE="$1" ;;
+            --suffix)
+                shift; [[ $# -gt 0 ]] || fatal "--suffix requires an argument"
+                SUFFIX="$1" ;;
             -h|--help) usage ;;
             [0-9]*.[0-9]*) KERNEL_VERSION="$1" ;;
-            --clean|--cleanup) CLEAN_BUILD=true ;;
-            --suffix)
-                shift
-                [[ $# -eq 0 ]] && fatal "--suffix requires an argument"
-                SUFFIX="$1"
-                ;;
             *) fatal "Unknown option: $1" ;;
         esac
         shift
     done
+    return 0
 }
 
-##
-# Displays the script's usage instructions and exits.
-##
 usage() {
     cat <<EOF
 Usage: $SCRIPT_NAME [version] [options]
-Options:
-  --clean                        Cleans the build directory
-  --llvm                         Use LLVM/clang toolchain
-  --rt                           Apply RT patches
-  --vm                           Build a stripped-down VM kernel
-  --add-patches                  Apply patches from configured patchdir
-  --upload-nexus                 Upload built packages to Nexus
-  --upload-pkgcloud              Upload packages to Packagecloud
-  --publish                      Only publish release to GitHub (no build)
-  --dry-run                      Build and package without uploading or publishing
-  --menuconfig                   Runs make menuconfig on a config
-  --arch <arch>                  Set target architecture (e.g. x86_64, arm64)
-  --cross-compile <prefix>       Set cross-compiler prefix (e.g. aarch64-linux-gnu-)
-  --suffix <str>                 Set custom localversion suffix
-  -h, --help                     Show this help
 
-Examples:
-  $SCRIPT_NAME                    # Builds latest vanilla kernel
-  $SCRIPT_NAME 6.9.3 --vm         # Builds stripped kernel for 6.9.3
-  $SCRIPT_NAME 6.9.3 --arch arm64 --cross-compile aarch64-linux-gnu- --suffix test
-  $SCRIPT_NAME 6.9.3 --publish    # Only publish GitHub release
-  $SCRIPT_NAME 6.9.3 --dry-run    # Build and package without uploading or publishing
+Modes (default: build):
+  --upload                 Push the debs of a built version to packagecloud
+  --publish                Commit configs, tag and create the GitHub release
+  --menuconfig             Edit a config interactively
+  --clean                  Remove build leftovers
+  --prune [--keep N]       Delete all but the newest N versions (default 2) from release and build dirs
+  (--upload/--publish use the last built version unless one is given)
+
+Build options:
+  --vm | --rt              Flavor (default: vanilla)
+  --llvm | --gcc           Toolchain (default: "llvm" in config.json)
+  --lto                    ThinLTO (LLVM only; slow, defeats much of ccache)
+  --add-patches            Apply patches from patchdir
+  --arch <arch>            Target architecture (x86_64, arm64)
+  --cross-compile <prefix> Cross toolchain prefix (e.g. aarch64-linux-gnu-)
+  --suffix <str>           Local version suffix (default: ${DEFAULT_SUFFIX})
+
+Upload/publish options:
+  --nexus                  Also upload to Nexus
+  --allow-unsigned         Accept packages not signed with the stable key
 EOF
     exit 0
-}
-
-##
-# Generates a diff of the kernel configuration.
-# It compares the final '.config' file used for the build against a baseline
-# configuration file (e.g., 'vanilla-x86_64.config') to show what has changed.
-# The result is saved to a file in the release directory.
-##
-config_diff() {
-    # Determine the configuration variant based on flags
-    local config_variant="vanilla"
-    if [[ "$USE_VM" == true ]]; then
-        config_variant="vm"
-    elif [[ "$USE_RT" == true ]]; then
-        config_variant="rt"
-    fi
-
-    # Define the baseline config file path, preferring arch-specific
-    local arch_config_source="${CONFIGDIR}/${config_variant}-${ARCH}.config"
-    local generic_config_source="${CONFIGDIR}/${config_variant}.config"
-    local config_source=""
-
-    if [[ -f "$arch_config_source" ]]; then # Always prefer arch-specific
-        config_source="$arch_config_source"
-    elif [[ -z "$CROSS_COMPILE" && -f "$generic_config_source" ]]; then # Fallback only for native builds
-        config_source="$generic_config_source"
-    else
-        if [[ -n "$CROSS_COMPILE" ]]; then
-            log "Cross-compiling, but no baseline arch-specific config found at ${arch_config_source}. Skipping diff." "WARN"
-        else
-            log "No baseline config found for variant '${config_variant}' (arch '${ARCH}'). Skipping diff." "WARN"
-        fi
-        return
-    fi
-
-    local active_config="${SOURCEDIR}/.config"
-
-    # Validate that the active config file exists
-    [[ ! -f "$active_config" ]] && fatal "Missing active kernel config: $active_config"
-
-    # Ensure that the diffconfig tool exists and is executable
-    if [[ ! -x "${SOURCEDIR}/scripts/diffconfig" ]]; then
-        fatal "diffconfig tool not found or not executable at ${SOURCEDIR}/scripts/diffconfig"
-    fi
-
-    # Ensure the release directory exists
-    mkdir -p "$RELEASEDIR"
-
-    log "Generating kernel config differences for '$config_variant'..."
-    "${SOURCEDIR}/scripts/diffconfig" "$config_source" "$active_config" > "$RELEASEDIR/config_changes-${config_variant}.diff"
-    log "Config changes stored at $RELEASEDIR/config_changes-${config_variant}.diff"
-
-    # Safely enhance the diff output with markdown formatting for GitHub release notes
-    log "Attempting to enrich config diff for markdown..."
-    local enriched_file="${RELEASEDIR}/config_changes-${config_variant}-enriched.md"
-    local error_log
-    # Run the enricher, write its stdout to the enriched file, and capture stderr
-    if ! error_log=$(enrich_diff_markdown "$RELEASEDIR/config_changes-${config_variant}.diff" > "$enriched_file" 2>&1); then
-        log "Enriching config diff failed for variant '$config_variant'. This will not stop the build." "WARN"
-        log "Error details from enricher: ${error_log}" "DEBUG"
-        # Create a fallback markdown file with the raw diff and a warning.
-        {
-            echo "### Configuration Changes Analysis"
-            echo ""
-            echo "> **Warning:** Automatic analysis of config changes failed. The raw diff is provided below."
-            echo '```diff'
-            cat "$RELEASEDIR/config_changes-${config_variant}.diff"
-            echo '```'
-        } > "$enriched_file"
-        log "Created a fallback enriched file with the raw diff at ${enriched_file}"
-    else
-        log "Enriched config changes stored at ${enriched_file}"
-    fi
 }
 
 ##
@@ -526,138 +444,6 @@ enrich_diff_markdown() {
         fi
     }
 }
-
-
-##
-# Publishes the build artifacts to GitHub as a new release.
-# It commits any local changes, creates a Git tag for the version,
-# crafts a release description from the enriched config diffs, and uploads
-# the final .zip archives as release assets.
-##
-release_to_github() {
-    if [[ "$DRY_RUN" == true ]]; then
-        log "Dry run: skipping GitHub release and asset publication for $1." "INFO"
-        return
-    fi
-
-    pushd "/gitrepo" >/dev/null || fatal "Cannot change directory to Git repo"
-    
-    # Step 1: Set the Git repository's directory as safe.
-    git config --global --add safe.directory /gitrepo
-
-    # Step 2: Set up GitHub authentication.
-    command -v gh >/dev/null || fatal "GitHub CLI (gh) is required for release publishing"
-    if [[ -z "$GH_TOKEN" ]]; then
-        fatal "GitHub token (GH_TOKEN) is missing. Authentication will fail."
-    fi
-    export GH_TOKEN="${GH_TOKEN}"
-    gh auth status || fatal "GitHub authentication failed"
-    gh auth setup-git || fatal "GitHub authentication setup for git failed"
-
-    # Step 3: Set up the MAINTAINER information.
-    if [[ ! "$MAINTAINER" =~ .*\<.*@.*\> ]]; then
-        fatal "Invalid MAINTAINER format: '$MAINTAINER'. Expected format: 'Name <email@example.com>'"
-    fi
-    MAINTAINER_NAME="${MAINTAINER%% <*}"  # Extract name
-    MAINTAINER_EMAIL="${MAINTAINER##*<}"    # Extract email
-    MAINTAINER_EMAIL="${MAINTAINER_EMAIL%>}"
-    git config --global user.name "$MAINTAINER_NAME"
-    git config --global user.email "$MAINTAINER_EMAIL"
-    log "MAINTAINER is set to: ${MAINTAINER_NAME} <${MAINTAINER_EMAIL}>"
-
-    # Step 4: Commit configuration files (or any local changes) to the repo.
-    # Note: Adjust the files to commit as necessary.
-    git add .
-    git commit -m "$1" || log "No changes to commit"
-
-
-    # Step 5: Create a tag if it doesn’t exist, warn if it does.
-    local version="$1"
-    if git rev-parse "$version" >/dev/null 2>&1; then
-        log "[WARN] Tag '$version' already exists. Continuing as requested."
-    else
-        git tag "$version"
-        git push --tags
-    fi
-
-    # Step 6: Push commits.
-    git push
-
-    # Step 7: Craft a release readme from the enriched changelogs.
-    local release_notes="${HOME}/release.md"
-    {
-        echo "Kernel release: $version"
-        echo ""
-        echo "Includes:"
-        echo "- linux-image"
-        echo "- linux-headers"
-        echo "- linux-libc-dev"
-        echo ""
-        echo "Variants:"
-        if [[ -f "${RELEASEDIR}/config_changes-vanilla-enriched.md" ]]; then
-            echo "- vanilla-kernel: full Debian-based config"
-        fi
-
-        if [[ -f "${RELEASEDIR}/config_changes-vm-enriched.md" ]]; then
-            echo "- vm-kernel: minimal driver footprint for virtual machines"
-        fi
-
-        if [[ -f "${RELEASEDIR}/config_changes-rt-enriched.md" ]]; then
-            echo "- rt-kernel: real-time configuration"
-        fi
-        echo ""
-        echo "Source code is included as a ZIP archive (quilt format)"
-        echo "Built with a mildly cursed Bash script."
-        echo ""
-        echo "PS: We’ve taken the liberty of summarizing the configuration diff—because transparency is our middle name."
-    } > "$release_notes"
-
-    # Loop over all expected config variants (even if a diff file is missing for some, that’s fine)
-    for variant in vanilla vm rt; do
-        local diff_file="${RELEASEDIR}/config_changes-${variant}-enriched.md"
-        if [[ -f "$diff_file" && -s "$diff_file" ]]; then
-            echo "" >> "$release_notes"
-            echo "## ${variant} configuration changes" >> "$release_notes"
-            echo "" >> "$release_notes"
-            cat "$diff_file" >> "$release_notes"
-        else
-            log "No enriched config diff found for variant '$variant'; skipping."
-        fi
-    done
-
-    # Step 8: Loop through all the release assets.
-    mapfile -t assets < <(find "$RELEASEDIR" -type f \( -name "*${version}*.zip" -o -name "*${version}*.zip.sha256sum" \))
-    if [[ ${#assets[@]} -eq 0 ]]; then
-        fatal "No release assets found in $RELEASEDIR"
-    fi
-    log "Attaching the following assets to release: ${assets[*]}"
-
-    # Check if release exists
-    if gh release view "$version" >/dev/null 2>&1; then
-        log "Release for tag $version exists. Checking for asset conflicts."
-        for asset in "${assets[@]}"; do
-            asset_name="$(basename "$asset")"
-            if gh release view "$version" --json assets | grep -qF "\"name\": \"${asset_name}\""; then
-                echo "[WARN] Asset $asset_name already exists on release $version."
-                read -p "Do you want to delete and replace $asset_name? [y/N]: " ans
-                if [[ "$ans" =~ ^[Yy]$ ]]; then
-                    gh release delete-asset "$version" "$asset_name" --yes || log "[WARN] Failed to delete asset $asset_name"
-                    gh release upload "$version" "$asset" --clobber
-                else
-                    log "Skipping upload of $asset_name as requested."
-                fi
-            else
-                gh release upload "$version" "$asset"
-            fi
-        done
-    else
-        # Step 9: Create a draft GitHub release with the release notes and assets.
-        gh release create "$version" -t "Kernel release: $version" -F "$release_notes" "${assets[@]}"
-        log "Release $version published to GitHub as a draft."
-    fi
-    popd >/dev/null
-}
-
 ##
 # Validates that a downloaded file is a valid tarball and not an error page.
 # Checks file size, magic bytes, and tarball listability.
@@ -692,12 +478,12 @@ validate_tarball() {
         file_type=$(file "$tarball_path")
         case "$tar_ext" in
             xz)
-                if ! echo "$file_type" | grep -qi "XZ\|xz"; then
+                if ! grep -qi "xz" <<<"$file_type"; then
                     log "File type detection says: $file_type (expected XZ). Proceeding with tar test." "DEBUG"
                 fi
                 ;;
             zst)
-                if ! echo "$file_type" | grep -qi "Zstandard\|zst"; then
+                if ! grep -qiE "zstandard|zst" <<<"$file_type"; then
                     log "File type detection says: $file_type (expected Zstandard). Proceeding with tar test." "DEBUG"
                 fi
                 ;;
@@ -828,814 +614,717 @@ fetch_sources() {
 }
 
 ##
-# Configures the kernel source tree by running 'make olddefconfig'.
-# This command takes an existing .config file and updates it to be valid for the
-# current kernel version, resolving any new or removed options non-interactively.
+# Diffs the final .config against the baseline and writes a raw diff and an
+# enriched Markdown summary (used for the GitHub release notes), per version.
 ##
-configure_kernel() {
-    [[ -z "$SOURCEDIR" ]] && fatal "SOURCEDIR is not set"
-
-    pushd "$SOURCEDIR" >/dev/null || fatal "Failed to enter source directory: $SOURCEDIR"
-
-    # Build up the make options
-    local make_opts=()
-
-    if [[ "$USE_LLVM" == true || "${LLVM:-false}" == true ]]; then
-        make_opts+=("LLVM=1" "LLVM_IAS=1")
+config_diff() {
+    local baseline active="${SOURCEDIR}/.config"
+    baseline=$(baseline_config)
+    if [[ -z "$baseline" ]]; then
+        log "No baseline config for '$(flavor)' (${ARCH}); skipping config diff." "WARN"
+        return 0
     fi
+    [[ -f "$active" ]] || fatal "Missing active kernel config: $active"
+    [[ -x "${SOURCEDIR}/scripts/diffconfig" ]] || fatal "diffconfig not found at ${SOURCEDIR}/scripts/diffconfig"
 
-    if [[ -n "${CCOPTS:-}" ]]; then
-        if [[ -n "$CROSS_COMPILE" ]]; then
-            local cross_cc="${CCOPTS/gcc/${CROSS_COMPILE}gcc}"
-            make_opts+=("CC=${cross_cc}" "HOSTCC=${CCOPTS}")
-        else
-            make_opts+=("CC=${CCOPTS}" "HOSTCC=${CCOPTS}")
-        fi
+    # Compare with the signing key path reset, as archive_config stores it.
+    local normalized
+    normalized=$(mktemp)
+    cp "$active" "$normalized"
+    "${SOURCEDIR}/scripts/config" --file "$normalized" --set-str MODULE_SIG_KEY "$THROWAWAY_KEY"
+
+    local base
+    base="${RELEASEDIR}/config_changes-$(flavor)-${KERNEL_VERSION}"
+    "${SOURCEDIR}/scripts/diffconfig" "$baseline" "$normalized" > "${base}.diff"
+    rm -f "$normalized"
+    log "Config changes stored at ${base}.diff"
+
+    local error_log
+    if ! error_log=$(enrich_diff_markdown "${base}.diff" 2>&1 > "${base}-enriched.md"); then
+        log "Enriching the config diff failed; falling back to the raw diff. ${error_log}" "WARN"
+        {
+            echo "### Configuration Changes Analysis"
+            echo ""
+            echo "> **Warning:** Automatic analysis of config changes failed. The raw diff is provided below."
+            echo '```diff'
+            cat "${base}.diff"
+            echo '```'
+        } > "${base}-enriched.md"
     fi
-
-    if [[ -n "${LD:-}" ]]; then
-        if command -v "${LD}" >/dev/null 2>&1; then
-            make_opts+=( "LD=${LD}" )
-        else
-            log "Requested linker '${LD}' not found in PATH; skipping LD override" "WARN"
-        fi
-    fi
-
-    make_opts+=("-j$(nproc)" "olddefconfig")
-    log "Running make olddefconfig with options: ${make_opts[*]}"
-    make ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" "${make_opts[@]}"
-
-    popd >/dev/null
 }
 
+# --- Source tree ---
+
 ##
-# Prepares the kernel source tree for a build.
-# This is a high-level function that orchestrates fetching the sources,
-# copying the correct baseline .config file, applying any automated tweaks
-# (like for LLVM or RT), and running the initial configuration step.
+# Fetches the sources, copies the baseline config, applies signing/toolchain/RT
+# settings and runs olddefconfig.
 ##
 prepare_source_tree() {
-    # Ensure we have a valid config loaded
-    parse_config
-
-    # Fetch the sources if not already fetched
     fetch_sources
 
-    # Select and copy a baseline configuration
-    local config_variant="vanilla"
-    [[ "$USE_VM" == true ]] && config_variant="vm"
-    [[ "$USE_RT" == true ]] && config_variant="rt"
-
-    # Prefer architecture-specific config, fall back to generic
-    local arch_config_source="${CONFIGDIR}/${config_variant}-${ARCH}.config"
-    local generic_config_source="${CONFIGDIR}/${config_variant}.config"
-    local config_source=""
-
-    if [[ -f "$arch_config_source" ]]; then # Always prefer arch-specific
-        config_source="$arch_config_source"
-    elif [[ -z "$CROSS_COMPILE" && -f "$generic_config_source" ]]; then # Fallback only for native builds
-        config_source="$generic_config_source"
-    else
-        if [[ -n "$CROSS_COMPILE" ]]; then
-            fatal "Cross-compiling, but architecture-specific config not found: ${arch_config_source}"
-        else
-            fatal "Missing kernel config: Tried ${arch_config_source} and ${generic_config_source}"
-        fi
+    local config_source
+    config_source=$(baseline_config)
+    if [[ -z "$config_source" ]]; then
+        fatal "No baseline config for flavor '$(flavor)' and arch '${ARCH}' in ${CONFIGDIR}"
     fi
-
     log "Copying baseline configuration from $config_source"
     cp "$config_source" "${SOURCEDIR}/.config"
 
-    pushd "$SOURCEDIR" >/dev/null || fatal "Failed to enter source directory: $SOURCEDIR"
-
-    # Apply optional adjustments based on build mode
+    setup_signing
     apply_llvm_tweaks
     apply_rt_tweaks
-    disable_signing
-
-    # Preconfigure the kernel; this applies any non-interactive changes
-    # that you want even before interactive tweaking.
     configure_kernel
+}
 
-    popd >/dev/null
+configure_kernel() {
+    log "Running olddefconfig with: $(make_args | tr '\n' ' ')"
+    kmake olddefconfig
 }
 
 ##
-# Provides an interactive way to modify the kernel configuration.
-# It prepares the source tree just like a normal build, then launches
-# 'make menuconfig' to allow the user to make changes. Afterward, it archives
-# the new configuration.
+# Module signing with the stable key from $KEYS_DIR (shared by all build machines).
+# Without it, the kernel's per-build throwaway key is used and the build is
+# recorded as unsigned, which upload/publish refuse.
 ##
+setup_signing() {
+    local cfg="${SOURCEDIR}/scripts/config"
+    pushd "$SOURCEDIR" >/dev/null || fatal "Cannot enter $SOURCEDIR"
+
+    # Debian's trusted/revocation key lists point at files we don't have.
+    "$cfg" --disable SYSTEM_TRUSTED_KEYS --set-str SYSTEM_TRUSTED_KEYS "" \
+           --disable SYSTEM_REVOCATION_KEYS --set-str SYSTEM_REVOCATION_KEYS "" \
+        || fatal "Failed to clear trusted/revocation key lists"
+
+    "$cfg" --enable MODULE_SIG --enable MODULE_SIG_ALL \
+           --disable MODULE_SIG_SHA256 --enable MODULE_SIG_SHA512 \
+        || fatal "Failed to enable module signing"
+
+    if [[ -r "$SIGNING_KEY" && -r "$SIGNING_CERT" ]]; then
+        "$cfg" --set-str MODULE_SIG_KEY "$SIGNING_KEY" || fatal "Failed to set MODULE_SIG_KEY"
+        SIGNED="yes"
+        log "Signing modules and kernel image with the stable key in ${KEYS_DIR}" "INFO"
+    else
+        "$cfg" --set-str MODULE_SIG_KEY "$THROWAWAY_KEY" || fatal "Failed to set MODULE_SIG_KEY"
+        SIGNED="no"
+        log "No signing key in ${KEYS_DIR} (run 'make keygen' or copy keys/ from another machine). Using a throwaway key; this build cannot be uploaded or published." "WARN"
+    fi
+    popd >/dev/null
+}
+
+apply_llvm_tweaks() {
+    [[ "$USE_LTO" == true ]] || return 0
+    log "Enabling ThinLTO"
+    "${SOURCEDIR}/scripts/config" --file "${SOURCEDIR}/.config" \
+        --enable LTO_CLANG --enable LTO_CLANG_THIN --disable LTO_NONE
+}
+
+apply_rt_tweaks() {
+    [[ "$USE_RT" == true ]] || return 0
+    log "Applying real-time (PREEMPT_RT) config tweaks"
+    "${SOURCEDIR}/scripts/config" --file "${SOURCEDIR}/.config" \
+        --enable EXPERT --enable PREEMPT_RT --disable PREEMPT_VOLUNTARY --disable PREEMPT_NONE
+}
+
 run_menuconfig() {
-    [[ ! -t 0 ]] && fatal "Menuconfig requires interactive terminal"
-
-    # Prepare the source tree in a consistent way with the rest of the build system.
+    [[ -t 0 ]] || fatal "menuconfig needs an interactive terminal"
+    ensure_build_version
     prepare_source_tree
-
-    pushd "$SOURCEDIR" >/dev/null || fatal "Failed to enter source directory: $SOURCEDIR"
-
-    # Launch interactive menuconfig
-    log "Entering interactive menuconfig; adjust your kernel configuration and save changes when done."
-    make menuconfig
-    popd >/dev/null
-
-    # Archive the final configuration for future reproducibility.
+    log "Starting menuconfig; save when done."
+    kmake menuconfig
     archive_config
-
-    log "Menuconfig complete. To build:"
-    log "  $0 ${KERNEL_VERSION} \\"
-    [[ "$USE_VM" == true ]] && log "    --vm \\"
-    [[ "$USE_RT" == true ]] && log "    --rt \\"
-    [[ "$USE_LLVM" == true ]] && log "    --llvm"
-    exit 0
+    log "Menuconfig complete. Build with: make $(flavor)" "INFO"
 }
 
-##
-# Modifies the kernel .config file to disable module and kernel image signing.
-# This is useful to prevent build failures in environments where signing keys
-# are not configured.
-##
-disable_signing() {
-    [[ -z "$SOURCEDIR" ]] && fatal "SOURCEDIR not set; cannot disable signing"
-
-    pushd "$SOURCEDIR" >/dev/null || fatal "Failed to enter source directory: $SOURCEDIR"
-    log "Disabling kernel signing to avoid build failures due to missing keys"
-
-    # Disable trusted keys & revocation keys. These disable any signing checks.
-    if ! ./scripts/config --disable SYSTEM_TRUSTED_KEYS; then
-        fatal "Failed to disable SYSTEM_TRUSTED_KEYS"
-    fi
-    if ! ./scripts/config --disable SYSTEM_REVOCATION_KEYS; then
-        fatal "Failed to disable SYSTEM_REVOCATION_KEYS"
-    fi
-    if ! ./scripts/config --set-str CONFIG_SYSTEM_TRUSTED_KEYS ""; then
-        fatal "Failed to unset CONFIG_SYSTEM_TRUSTED_KEYS"
-    fi
-
-    popd >/dev/null
-}
-
-##
-# Applies custom patches to the kernel source tree.
-# It looks for any '.patch' files in the configured PATCHDIR and applies them using 'patch -p1'.
-##
 apply_patches() {
-    if [[ "$ADD_PATCHES" != true ]]; then
-        log "Patch application is disabled. Skipping."
-        return
-    fi
-
-    [[ -z "$PATCHDIR" ]] && fatal "PATCHDIR is not set"
+    [[ "$ADD_PATCHES" == true ]] || return 0
     [[ -d "$PATCHDIR" ]] || fatal "Patch directory does not exist: $PATCHDIR"
 
     shopt -s nullglob
-    local patches=("$PATCHDIR"/*.patch)
-
+    local patches=("$PATCHDIR"/*.patch) patch
+    shopt -u nullglob
     if [[ ${#patches[@]} -eq 0 ]]; then
         log "No patches to apply in $PATCHDIR"
-        return
+        return 0
     fi
 
-    pushd "$SOURCEDIR" >/dev/null || fatal "Failed to change to source directory: $SOURCEDIR"
-
+    pushd "$SOURCEDIR" >/dev/null || fatal "Cannot enter $SOURCEDIR"
     for patch in "${patches[@]}"; do
-        log "Preparing to apply patch: $patch"
-
-        # Optional dry-run check to see if patch is applicable
-        if patch --dry-run -N -p1 < "$patch" > /dev/null 2>&1; then
-            log "Dry-run successful, applying patch: $patch"
+        if patch --dry-run -N -p1 < "$patch" >/dev/null 2>&1; then
+            log "Applying patch: $patch"
             patch -N -p1 < "$patch" || fatal "Failed to apply patch: $patch"
         else
-            log "Patch $patch appears to have been already applied or is not applicable. Skipping."
+            log "Patch $patch is already applied or does not apply; skipping." "WARN"
         fi
     done
-
     popd >/dev/null
 }
 
+# --- Build and packaging ---
+
 ##
-# The main kernel compilation function.
-# It runs 'make' to build the kernel, then 'make modules', and finally
-# 'make bindeb-pkg' to create the Debian packages (.deb).
+# Builds the kernel and modules, then the Debian packages (bindeb-pkg).
 ##
 build_kernel() {
-    [[ -z "$SOURCEDIR" ]] && fatal "SOURCEDIR not set for build"
-    [[ ! -d "$SOURCEDIR" ]] && fatal "Source directory does not exist: $SOURCEDIR"
+    [[ -d "${SOURCEDIR:-}" ]] || fatal "Source directory does not exist: ${SOURCEDIR:-unset}"
 
-    pushd "$SOURCEDIR" >/dev/null || fatal "Failed to enter source directory: $SOURCEDIR"
-
-    # Build up the make parameters as an array.
-    local make_params=()
-
-    # Preserve compiler options; avoid eval by using arrays directly
-    if [[ -n "${CCOPTS:-}" ]]; then
-        if [[ -n "$CROSS_COMPILE" ]]; then
-            # For cross-compiling, construct the CROSS_COMPILE-prefixed compiler
-            # Note: This assumes CCOPTS is a simple command like 'gcc' or 'clang'
-            local cross_cc="${CCOPTS/gcc/${CROSS_COMPILE}gcc}"
-            make_params+=("CC=${cross_cc}" "HOSTCC=${CCOPTS}")
-        else
-            make_params+=("CC=${CCOPTS}" "HOSTCC=${CCOPTS}")
-        fi
+    # Package metadata: maintainer from config.json instead of root@<container id>.
+    if [[ "$MAINTAINER" =~ ^(.*[^[:space:]])[[:space:]]*\<(.+@.+)\>$ ]]; then
+        export DEBFULLNAME="${BASH_REMATCH[1]}"
+        export DEBEMAIL="${BASH_REMATCH[2]}"
     fi
+    # Same uname -v on every build machine.
+    export KBUILD_BUILD_USER="${KBUILD_BUILD_USER:-$DEFAULT_SUFFIX}"
+    export KBUILD_BUILD_HOST="${KBUILD_BUILD_HOST:-kernel-deb}"
 
-    # Set LLVM options if enabled.
-    if [[ "$USE_LLVM" == true || "${LLVM:-false}" == true ]]; then
-        make_params+=( "LLVM=1" "LLVM_IAS=1" )
-    fi
+    log "Building kernel with $(nproc) jobs: $(make_args | tr '\n' ' ')" "INFO"
+    kmake || fatal "Kernel build failed"
 
-    local jobs
-    jobs=$(nproc)
-
-    log "Building kernel with ${jobs} parallel jobs"
-    log "Running: make -j${jobs} ${make_params[*]}"
-
-    # Build the kernel
-    make -j"${jobs}" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" "${make_params[@]}" || fatal "Kernel build failed"
-
-    # Build kernel modules
-    log "Building kernel modules..."
-    make -j"${jobs}" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" "${make_params[@]}" modules || fatal "Kernel modules build failed"
-
-    # Package kernel into a deb package; fallback LOCALVERSION to 'custom' if not provided.
-    log "Packaging kernel with deb-pkg..."
-    make -j"${jobs}" ARCH="$ARCH" CROSS_COMPILE="$CROSS_COMPILE" "${make_params[@]}" bindeb-pkg LOCALVERSION=-${SUFFIX:-toeirei} || fatal "Kernel packaging failed"
-
-    popd >/dev/null
+    log "Packaging kernel with bindeb-pkg..."
+    kmake bindeb-pkg || fatal "Kernel packaging failed"
 }
 
 ##
-# Creates a Debian "meta-package" using 'equivs-build'.
-# This is a small, empty package whose sole purpose is to depend on the actual
-# kernel packages (image, headers, libc-dev). This provides a convenient way
-# to install a complete kernel set with a single package name (e.g., 'vanilla-kernel').
+# Signs vmlinuz inside the linux-image .deb for Secure Boot (sbsign), verifies
+# it and repacks the package. The modules were already signed by the build.
+##
+sign_image_deb() {
+    if [[ "$SIGNED" != "yes" ]]; then
+        log "Unsigned build: skipping Secure Boot signing of the kernel image." "WARN"
+        return 0
+    fi
+    command -v sbsign >/dev/null || fatal "sbsign not found (sbsigntool missing from the image)"
+
+    local deb tmp img rel
+    local found=0
+    while IFS= read -r -d '' deb; do
+        found=1
+        tmp=$(mktemp -d)
+        dpkg-deb -R "$deb" "$tmp" || fatal "Failed to unpack $deb"
+        for img in "$tmp"/boot/vmlinuz-*; do
+            [[ -f "$img" ]] || fatal "No vmlinuz found in $deb"
+            sbsign --key "$SIGNING_KEY" --cert "$SIGNING_CERT" --output "${img}.signed" "$img" \
+                || fatal "sbsign failed for $(basename "$img")"
+            mv -f "${img}.signed" "$img"
+            sbverify --cert "$SIGNING_CERT" "$img" >/dev/null || fatal "sbverify failed for $(basename "$img")"
+            # Keep DEBIAN/md5sums in step with the signed image.
+            if [[ -f "$tmp/DEBIAN/md5sums" ]]; then
+                rel="${img#"$tmp"/}"
+                awk -v f="$rel" -v sum="$(md5sum "$img" | cut -d' ' -f1)" \
+                    '$2 == f { $1 = sum } { print $1 "  " $2 }' "$tmp/DEBIAN/md5sums" > "$tmp/md5sums.new"
+                mv -f "$tmp/md5sums.new" "$tmp/DEBIAN/md5sums"
+            fi
+            log "Signed $(basename "$img") for Secure Boot" "INFO"
+        done
+        dpkg-deb --root-owner-group -b "$tmp" "$deb" >/dev/null || fatal "Failed to repack $deb"
+        rm -rf "$tmp"
+    done < <(find "$BUILDPATH" -maxdepth 1 -type f -name 'linux-image-*.deb' ! -name '*-dbg_*' -print0)
+    [[ $found -eq 1 ]] || fatal "No linux-image package found in $BUILDPATH"
+}
+
+##
+# Builds the meta-package (vanilla-kernel / vm-kernel / rt-kernel) that depends
+# on the image and headers, and announces that a reboot is needed.
 ##
 metapackage() {
-    # Ensure required variables are set
-    [[ -z "${BUILDPATH:-}" ]] && fatal "BUILDPATH is not set"
-    [[ -z "${KERNEL_VERSION:-}" ]] && fatal "KERNEL_VERSION is not set"
+    local version="$KERNEL_VERSION"
+    [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]] && version="${version}.0"
 
-    # If the kernel version is in x.y format, append .0
-    if [[ "$KERNEL_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
-        normalized_version="${KERNEL_VERSION}.0"
-    else
-        normalized_version="${KERNEL_VERSION}"
-    fi
-
-    # Determine build variant based on flags and compute the localversion suffix.
-    local package_name=""
+    local package_name
+    package_name="$(flavor)-kernel"
     local localversion=""
+    [[ "$USE_RT" == true ]] && localversion="-rt"
+    [[ "$USE_RT" != true && "$USE_VM" == true ]] && localversion="-vm"
+    localversion+="-$(suffix)"
+    local kernelrelease="${version}${localversion}"
+    local arch
+    arch=$(deb_arch)
 
-    # Determine debian architecture from kernel make ARCH
-    local deb_arch
-    if [[ "$ARCH" == "x86_64" ]]; then
-        deb_arch="amd64"
-    elif [[ "$ARCH" == "arm64" ]]; then
-        deb_arch="arm64"
-    else
-        fatal "Cannot determine debian architecture for ARCH=${ARCH}"
-    fi
-
-    if [[ "$USE_RT" == true ]]; then
-        package_name="rt-kernel"
-        localversion="-rt"
-    elif [[ "$USE_VM" == true ]]; then
-        package_name="vm-kernel"
-        localversion="-vm"
-    else
-        package_name="vanilla-kernel"
-        localversion=""
-    fi
-
-    # Append the base local version (e.g. "toeirei" by default, or whatever is set in SUFFIX)
-    localversion+="-${SUFFIX:-toeirei}"
-
-    log "Packaging kernel meta-package: ${package_name}"
-    log "Computed localversion string: ${localversion}"
-    log "Using kernel version: ${normalized_version}"
-
-    # Set up the dependency list based on the normalized kernel version and variant
-    local depends="linux-image-${normalized_version}${localversion},linux-headers-${normalized_version}${localversion},linux-libc-dev"
-
-    # Create a package directory for the current build
     local pkg_dir="${BUILDPATH}/${package_name}"
-    mkdir -p "$pkg_dir" || fatal "Failed to create package directory: $pkg_dir"
+    mkdir -p "$pkg_dir"
 
-    local cfg_file="${pkg_dir}/${package_name}.cfg"
-    log "Generating Debian meta-package config at: ${cfg_file}"
-
-
-    # Create postinst script to trigger reboot notification
-    cat >"${pkg_dir}/postinst" <<POSTINST
+    # Debian/Ubuntu reboot convention: /run/reboot-required (+ .pkgs), read by
+    # unattended-upgrades (Automatic-Reboot), motd and update-notifier.
+    cat > "${pkg_dir}/postinst" <<POSTINST
 #!/bin/sh
-touch /run/reboot-required
-echo "A new kernel was installed. Please reboot your system." > /run/reboot-required
+set -e
+if [ "\$1" = "configure" ] && [ -d /run ]; then
+    if [ -x /usr/share/update-notifier/notify-reboot-required ]; then
+        DPKG_MAINTSCRIPT_PACKAGE=linux-image-${kernelrelease} /usr/share/update-notifier/notify-reboot-required || true
+    else
+        echo "*** System restart required ***" > /run/reboot-required
+        grep -qsx "linux-image-${kernelrelease}" /run/reboot-required.pkgs || \\
+            echo "linux-image-${kernelrelease}" >> /run/reboot-required.pkgs
+    fi
+    echo "A new kernel (${kernelrelease}) was installed. Please reboot your system."
+fi
+exit 0
 POSTINST
-    chmod 0755 "${pkg_dir}/postinst"
 
-    # Generate the configuration file for the Debian meta-package
-    cat <<EOF >"$cfg_file"
+    cat > "${pkg_dir}/${package_name}.cfg" <<EOF
 Section: kernel
 Priority: optional
-Homepage: ${HOMEPAGE:-http://example.com}
-Standards-Version: ${normalized_version}
-
+Homepage: ${HOMEPAGE:-https://github.com/ToeiRei/kernel-deb}
 Package: ${package_name}
-Version: ${normalized_version}${localversion}
-Maintainer: ${MAINTAINER:-Your Name <email@example.com>}
-
-Depends: ${depends}
+Version: ${kernelrelease}
+Maintainer: ${MAINTAINER:-Kernel Builder <kernel@localhost>}
+Depends: linux-image-${kernelrelease}, linux-headers-${kernelrelease}, linux-libc-dev
 Provides: kernel-image
 Replaces: kernel-image
 Conflicts: kernel-image
-Architecture: ${deb_arch}
-Description: Meta-Package for the ${package_name} built on kernel version ${normalized_version}
-Post-Inst: postinst
+Architecture: ${arch}
+Postinst: postinst
+Description: Meta-package for the ${package_name} (Linux ${version})
+ Installs linux-image-${kernelrelease} and its headers.
 EOF
 
-    log "Assembling Debian meta-package for arch ${deb_arch} using equivs-build"
-    pushd "$pkg_dir" >/dev/null || fatal "Unable to change to package directory: $pkg_dir"
-    if ! equivs-build --arch "${deb_arch}" "${cfg_file}"; then
-        popd >/dev/null
-        fatal "Failed to build Debian meta-package using equivs-build"
-    fi
-    popd >/dev/null
+    log "Building meta-package ${package_name} ${kernelrelease}"
+    (cd "$pkg_dir" && equivs-build --arch "$arch" "${package_name}.cfg") \
+        || fatal "equivs-build failed for ${package_name}"
 
-    log "Debian meta-package generated successfully: ${package_name} (version: ${normalized_version}${localversion})"
+    dpkg-deb -I "$pkg_dir"/${package_name}_*.deb postinst >/dev/null 2>&1 \
+        || fatal "Meta-package ${package_name} was built without its postinst"
 }
 
+# Non-debug .debs for the current arch, NUL-separated.
+find_debs() {
+    local dir="$1" arch
+    arch=$(deb_arch)
+    find "$dir" -maxdepth 2 -type f \( -name "*_${arch}.deb" -o -name "*_all.deb" \) \
+        ! -name '*-dbg_*' ! -name '*dbgsym*' -print0
+}
 
 ##
-# Packages the final build artifacts into a distributable format.
-# It finds all the generated .deb files (excluding debug symbols), and bundles
-# them into a single .zip archive, which is then placed in the release directory.
-# A SHA256 checksum for the zip file is also generated.
+# Zips the packages of this build into the release directory, with a checksum.
 ##
 package_kernel() {
-    # Determine debian architecture from kernel make ARCH
-    local deb_arch
-    if [[ "$ARCH" == "x86_64" ]]; then
-        deb_arch="amd64"
-    elif [[ "$ARCH" == "arm64" ]]; then
-        deb_arch="arm64"
-    else
-        fatal "Cannot determine debian architecture for ARCH=${ARCH}"
-    fi
-
-    # Recursively find all .deb files in BUILDPATH for the current architecture.
-    mapfile -t all_debs < <(find "$BUILDPATH" -type f \( -name "*_${deb_arch}.deb" -o -name "*_all.deb" \))
-
-    # Ensure we found at least one .deb file.
-    if [[ ${#all_debs[@]} -eq 0 ]]; then
-        fatal "No .deb packages found in $BUILDPATH for architecture ${deb_arch}"
-    fi
-
-    # Filter out debug packages which typically contain "dbg" or "dbgsym" in their names.
     local debs=()
-    for deb in "${all_debs[@]}"; do
-        if [[ "$deb" == *dbg*.deb || "$deb" == *dbgsym*.deb ]]; then
-            log "Skipping debug symbols package: $deb"
-        else
-            debs+=("$deb")
-        fi
-    done
+    mapfile -d '' -t debs < <(find_debs "$BUILDPATH")
+    [[ ${#debs[@]} -gt 0 ]] || fatal "No .deb packages found in $BUILDPATH"
 
-    # Abort if, after filtering, no packages remain.
-    if [[ ${#debs[@]} -eq 0 ]]; then
-        fatal "No non-debug .deb packages found in $BUILDPATH for architecture ${deb_arch}"
-    fi
-
-    mkdir -p "$RELEASEDIR" || fatal "Failed to create release directory: $RELEASEDIR"
-
-    # Determine build flavor.
-    local flavor="vanilla"  # default flavor
-    if [[ "$USE_RT" == true ]]; then
-        flavor="rt"
-    elif [[ "$USE_VM" == true ]]; then
-        flavor="vm"
-    fi
-
-    # Append _llvm if LLVM is enabled.
-    local llvm_tag=""
-    if [[ "$USE_LLVM" == true || "${LLVM:-false}" == true ]]; then
-        llvm_tag="_llvm"
-    fi
-
-    # Optional custom tag if defined.
-    local custom_tag=""
-	if [[ -n "${SUFFIX:-}" ]]; then
-		custom_tag="_${SUFFIX}"
-	else
-		custom_tag="_toeirei"
-	fi
-
-    # Construct the zip name using your schema: <flavor>_<version>_<arch>[_llvm][_<custom>].zip
-    local zipname="${flavor}-kernel_${KERNEL_VERSION}_${deb_arch}${llvm_tag}${custom_tag}.zip"
-    log "Packaging .deb files into $zipname"
-
-    # Create a zip archive containing only the filtered .deb packages.
+    local zipname
+    zipname="$(flavor)-kernel_${KERNEL_VERSION}_$(deb_arch)_$(suffix).zip"
+    rm -f "$RELEASEDIR/$zipname" "$RELEASEDIR/$zipname.sha256sum"
     zip -j "$RELEASEDIR/$zipname" "${debs[@]}" || fatal "Zip packaging failed"
-
-    # Generate a SHA-256 checksum for the zip file.
-    local checksum_file="$RELEASEDIR/${zipname}.sha256sum"
-    sha256sum "$RELEASEDIR/$zipname" > "$checksum_file" || fatal "Checksum generation failed"
-    log "Checksum generated at $checksum_file"
+    (cd "$RELEASEDIR" && sha256sum "$zipname" > "$zipname.sha256sum") || fatal "Checksum generation failed"
+    log "Packaged ${#debs[@]} packages into $zipname" "INFO"
 }
 
 ##
-# Uploads the generated Debian packages to remote repositories.
-# It supports uploading to both Packagecloud and/or a Nexus repository,
-# based on the command-line flags and configuration.
-##
-upload_kernel() {
-    if [[ "$DRY_RUN" == true ]]; then
-        if [[ "$UPLOAD_PACKAGECLOUD" == true || "$UPLOAD_NEXUS" == true ]]; then
-            log "Dry run: skipping Packagecloud and Nexus package uploads." "INFO"
-        fi
-        return
-    fi
-
-    # If neither upload flag is enabled, simply return.
-    [[ "$UPLOAD_PACKAGECLOUD" == false && "$UPLOAD_NEXUS" == false ]] && return
-
-    # Determine debian architecture from kernel make ARCH
-    local deb_arch
-    if [[ "$ARCH" == "x86_64" ]]; then
-        deb_arch="amd64"
-    elif [[ "$ARCH" == "arm64" ]]; then
-        deb_arch="arm64"
-    else
-        fatal "Cannot determine debian architecture for ARCH=${ARCH}"
-    fi
-
-    # Gather all .deb files for the current architecture from BUILDPATH.
-    mapfile -t debs < <(find "$BUILDPATH" -maxdepth 2 -type f \( -name "*_${deb_arch}.deb" -o -name "*_all.deb" \))
-
-    if [[ ${#debs[@]} -eq 0 ]]; then
-         fatal "No deb packages found in $BUILDPATH for architecture ${deb_arch}"
-    fi
-
-    if [[ "$UPLOAD_PACKAGECLOUD" == true ]]; then
-        [[ -z "$PACKAGECLOUD_DEB" ]] && fatal "PACKAGECLOUD_DEB not set"
-        log "Uploading to Packagecloud" "INFO"
-        for pkg in "${debs[@]}"; do
-            # Skip debug packages (they tend to be huge)
-            if [[ "$pkg" == *dbg*.deb || "$pkg" == *dbgsym*.deb ]]; then
-                log "Skipping debug package: $pkg for Packagecloud"
-                continue
-            fi
-
-            # Attempt to push the package with retries
-            local attempt success=0 output
-            for attempt in {1..3}; do
-                if output=$(package_cloud push "$PACKAGECLOUD_DEB" "$pkg" 2>&1); then
-                    log "Successfully uploaded $pkg to Packagecloud on attempt $attempt."
-                    success=1
-                    break
-                else
-                    if [[ "$output" == *"Filename has already been taken"* ]]; then
-                        log "Package $(basename "$pkg") already exists on Packagecloud. Skipping."
-                        success=1
-                        break
-                    fi
-                    log "Attempt $attempt to push $(basename "$pkg") to Packagecloud failed. Retrying in 2 seconds... Error: $output" "WARN"
-                    sleep 2
-                fi
-            done
-            if [[ $success -ne 1 ]]; then
-                log "Failed to upload $pkg to Packagecloud after 3 attempts. Skipping this package." "ERROR"
-            fi
-
-            # Optional: If you have a second Packagecloud repository, push there too.
-            if [[ -n "${PACKAGECLOUD_DEB2:-}" ]]; then
-                success=0
-                for attempt in {1..3}; do
-                    if output=$(package_cloud push "$PACKAGECLOUD_DEB2" "$pkg" 2>&1); then
-                        log "Successfully uploaded $pkg to secondary Packagecloud repo on attempt $attempt."
-                        success=1
-                        break
-                    else
-                        if [[ "$output" == *"Filename has already been taken"* ]]; then
-                            log "Package $(basename "$pkg") already exists in secondary Packagecloud repo. Skipping."
-                            success=1
-                            break
-                        fi
-                        log "Attempt $attempt to push $(basename "$pkg") to secondary Packagecloud repo failed. Retrying in 2 seconds... Error: $output" "WARN"
-                        sleep 2
-                    fi
-                done
-                if [[ $success -ne 1 ]]; then
-                    log "Failed to upload $pkg to secondary Packagecloud repo after 3 attempts." "ERROR"
-                fi
-            fi
-        done
-    fi
-
-    if [[ "$UPLOAD_NEXUS" == true ]]; then
-         [[ -z "$NEXUS_USER" || -z "$NEXUS_PW" || -z "$NEXUS_REPO" ]] && fatal "Nexus credentials or repo not configured"
-         log "Uploading to Nexus" "INFO"
-         for pkg in "${debs[@]}"; do
-			curl --max-time 60 -u "${NEXUS_USER}:${NEXUS_PW}" -H "Content-Type: multipart/form-data" --data-binary "@${pkg}" "${NEXUS_REPO}"
-         done
-    fi
-}
-
-##
-# Cleans up temporary files and directories created during the build process.
-# This includes the extracted source directory, build metadata, and intermediate package files.
-##
-cleanup_artifacts() {
-    log "Starting cleanup of build artifacts..."
-
-    # Remove the extracted source directory with safety guards.
-    if [[ -n "${SOURCEDIR:-}" && -d "$SOURCEDIR" && "$SOURCEDIR" != "/" ]]; then
-        log "Removing source directory: $SOURCEDIR"
-        rm -rf "$SOURCEDIR" || log "Warning: Failed to remove $SOURCEDIR"
-    fi
-
-    # Optionally remove the downloaded tarball.
-    #local tarball_path="$BUILDPATH/linux-${KERNEL_VERSION}.tar.xz"
-    #if [[ -f "$tarball_path" ]]; then
-    #    log "Removing tarball: $tarball_path"
-    #    rm -f "$tarball_path" || log "Warning: Failed to remove $tarball_path"
-    #fi
-
-    # Remove built .deb packages and build metadata files with safety checks.
-    if [[ -n "${BUILDPATH:-}" && -d "$BUILDPATH" && "$BUILDPATH" != "/" ]]; then
-        log "Removing generated .deb packages and build metadata from $BUILDPATH"
-        find "$BUILDPATH" -maxdepth 1 -type f \( -name '*.deb' -or -name '*.buildinfo' -or -name '*.changes' \) -exec rm -f {} +
-    fi
-
-    # Remove extracted kernel directories (e.g. linux-6.14.6) with safety checks.
-    if [[ -n "${BUILDPATH:-}" && -d "$BUILDPATH" ]]; then
-        while IFS= read -r -d '' dir; do
-            if [[ -d "$dir" && "$dir" != "/" ]]; then
-                log "Removing extracted kernel directory: $dir"
-                rm -rf "$dir" || log "Warning: Failed to remove directory $dir"
-            fi
-        done < <(find "$BUILDPATH" -maxdepth 1 -type d -name 'linux-*' -print0)
-    fi
-
-    # Remove meta-package directories (e.g., vanilla-kernel, rt-kernel, vm-kernel) with safety checks.
-    if [[ -n "${BUILDPATH:-}" && -d "$BUILDPATH" ]]; then
-        while IFS= read -r -d '' meta_dir; do
-            if [[ -d "$meta_dir" && "$meta_dir" != "/" ]]; then
-                log "Removing meta-package directory: $meta_dir"
-                rm -rf "$meta_dir" || log "Warning: Could not remove meta-package directory $meta_dir"
-            fi
-        done < <(find "$BUILDPATH" -maxdepth 1 -type d -name '*kernel' -print0)
-    fi
-
-    # Remove Debian source package files (.dsc, .orig.tar.gz, .debian.tar.*, etc.) with safety checks.
-    # These can cause dpkg-source to crash if left from previous failed builds.
-    if [[ -n "${BUILDPATH:-}" && -d "$BUILDPATH" && "$BUILDPATH" != "/" ]]; then
-        log "Removing stale Debian source package files from $BUILDPATH"
-        find "$BUILDPATH" -maxdepth 1 -type f \( -name '*.dsc' -or -name '*.orig.tar.*' -or -name '*.debian.tar.*' \) -exec rm -f {} + 2>/dev/null || true
-    fi
-
-    log "Cleanup completed."
-}
-
-##
-# Logs a summary of the build environment and configuration.
-# This includes kernel version, CPU count, toolchain info, and enabled build options.
-##
-log_environment() {
-    log $"Build Environment:
-Kernel: ${KERNEL_VERSION} | CPUs: $(nproc) | Mem: $(free -h | awk '/Mem:/{print $2}')
-Toolchain: $(gcc --version | head -n1) | CC: ${CCOPTS:-system default}
-Options: LLVM=$USE_LLVM, RT=$USE_RT, VM=$USE_VM, PATCHES=$ADD_PATCHES, DRY_RUN=$DRY_RUN, UPLOAD_NEXUS=$UPLOAD_NEXUS, UPLOAD_PACKAGECLOUD=$UPLOAD_PACKAGECLOUD" "INFO"
-}
-
-##
-# Archives the final '.config' file used for the build.
-# It copies the file from the source directory to the config directory, renaming it
-# to match the build flavor and architecture (e.g., 'vm-arm64.config') for future use.
-##
-archive_config() {
-    [[ -z "$SOURCEDIR" || -z "$CONFIGDIR" ]] && fatal "SOURCEDIR or CONFIGDIR not set"
-
-    local flavor="vanilla" # Default flavor
-    if [[ "$USE_RT" == true ]]; then
-        flavor="rt"
-    elif [[ "$USE_VM" == true ]]; then
-        flavor="vm"
-    fi
-
-    local target_config_path="${CONFIGDIR}/${flavor}-${ARCH}.config"
-
-    log "Archiving .config to ${target_config_path}"
-    cp "${SOURCEDIR}/.config" "$target_config_path" || \
-        log "Failed to archive .config for flavor '${flavor}' and arch '${ARCH}'. Continuing build." "WARN"
-}
-
-##
-# Applies kernel configuration tweaks specific to building with LLVM/Clang.
-# This typically involves enabling Link-Time Optimization (LTO).
-##
-apply_llvm_tweaks() {
-    [[ "$USE_LLVM" != true ]] && return
-    [[ -z "$SOURCEDIR" ]] && fatal "SOURCEDIR is not set"
-
-    pushd "$SOURCEDIR" >/dev/null || fatal "Cannot enter $SOURCEDIR"
-    log "Applying LLVM-specific kernel config tweaks (LTO enabled)"
-    ./scripts/config --enable LTO_CLANG
-    ./scripts/config --enable LTO_CLANG_THIN
-    ./scripts/config --disable LTO_NONE
-    popd >/dev/null
-}
-
-##
-# Applies kernel configuration tweaks specific to building a real-time (RT) kernel.
-# This enables the PREEMPT_RT option and related scheduler settings.
-##
-apply_rt_tweaks() {
-    [[ "$USE_RT" != true ]] && return
-    [[ -z "$SOURCEDIR" ]] && fatal "SOURCEDIR is not set"
-
-    pushd "$SOURCEDIR" >/dev/null || fatal "Cannot enter $SOURCEDIR"
-    log "Applying Real-Time kernel scheduler config tweaks"
-    ./scripts/config --enable PREEMPT_RT
-	./scripts/config --enable PREEMPT_LAZY
-    ./scripts/config --set-val PREEMPT 3
-    ./scripts/config --set-val SCHED_DEBUG 0
-    popd >/dev/null
-}
-
-##
-# Generates a Debian source package in the '3.0 (quilt)' format.
-# This creates the .dsc, .orig.tar.gz, and .debian.tar.xz files needed to
-# represent the source code and packaging instructions, then zips them for release.
+# Debian source package (3.0 quilt), zipped for the GitHub release.
 ##
 generate_source_package() {
-    [[ -z "$SOURCEDIR" || -z "$KERNEL_VERSION" ]] && 
-        fatal "Missing vars for source package generation"
-
-    local suffix="${SUFFIX:-toeirei}"
-    local package_name="vanilla-kernel"
-    [[ "$USE_RT" == true ]] && package_name="rt-kernel"
-    [[ "$USE_VM" == true ]] && package_name="vm-kernel"
+    local package_name
+    package_name="$(flavor)-kernel"
+    local srcdir_name orig_dirname
+    srcdir_name="$(basename "$SOURCEDIR")"
+    orig_dirname="${package_name}-${KERNEL_VERSION}"
 
     pushd "$SOURCEDIR/.." >/dev/null || fatal "Failed to enter source parent dir"
 
-    # Clean up any stale source package files from previous runs to prevent dpkg-source crashes
-    # dpkg-source can segfault if it tries to reuse corrupted .orig.tar.gz files
-    log "Cleaning up stale source package files..."
-    rm -f ${package_name}_${KERNEL_VERSION}*.orig.tar.* \
-          ${package_name}_${KERNEL_VERSION}*.dsc \
-          ${package_name}_${KERNEL_VERSION}*.debian.tar.* \
-          ${package_name}_${KERNEL_VERSION}*.tar.xz 2>/dev/null || true
+    # Stale files from failed runs make dpkg-source crash.
+    rm -f "${package_name}_${KERNEL_VERSION}"*.orig.tar.* "${package_name}_${KERNEL_VERSION}"*.dsc \
+          "${package_name}_${KERNEL_VERSION}"*.debian.tar.* "${package_name}_${KERNEL_VERSION}"*.tar.xz
 
-    # Create orig tarball with the correct directory name for quilt format
-    # The directory inside must be named ${package_name}-${KERNEL_VERSION}
     log "Creating upstream tarball..."
-    local srcdir_name="$(basename "$SOURCEDIR")"
-    local orig_dirname="${package_name}-${KERNEL_VERSION}"
-    
-    # Use tar's --transform option to rename the directory inside the archive
-    tar --transform "s|^${srcdir_name}|${orig_dirname}|" -czf "${package_name}_${KERNEL_VERSION}.orig.tar.gz" "$srcdir_name" || \
-        fatal "Failed to create orig tarball"
+    tar --transform "s|^${srcdir_name}|${orig_dirname}|" -czf "${package_name}_${KERNEL_VERSION}.orig.tar.gz" "$srcdir_name" \
+        || fatal "Failed to create orig tarball"
 
     pushd "$srcdir_name" >/dev/null || fatal "Failed to enter source dir"
-
-    # Set up minimal debian directory
-    mkdir -p debian || fatal "Failed creating debian dir"
+    mkdir -p debian/source
     cat > debian/control <<EOF
 Source: ${package_name}
 Section: kernel
 Priority: optional
-Maintainer: ${MAINTAINER:-"Kernel Builder <kernel@$(hostname)>"}
+Maintainer: ${MAINTAINER:-Kernel Builder <kernel@localhost>}
 Build-Depends: debhelper-compat (= 13), bc, flex, bison, libssl-dev
 Standards-Version: 4.6.2
 
 Package: ${package_name}
 Architecture: any
-Description: Custom built Linux kernel ${KERNEL_VERSION}-${suffix}
+Description: Custom built Linux kernel ${KERNEL_VERSION}-$(suffix)
  Built using a mildly cursed Bash script
 EOF
-
-    # Required packaging files
-    echo "13" > debian/compat
-    mkdir -p debian/source
     echo "3.0 (quilt)" > debian/source/format
-    # do not set local-options; writing "1.0" caused dpkg-source to
-    # interpret it as an invalid option ("--1.0") and trigger warnings
-    # and, on some environments, a crash. Leave the file absent unless
-    # specific options are required.
-
-    # Minimal changelog
     cat > debian/changelog <<EOF
-${package_name} (${KERNEL_VERSION}-${suffix}) unstable; urgency=low
+${package_name} (${KERNEL_VERSION}-$(suffix)) unstable; urgency=low
 
-  * YOLO-built kernel package
-  * Mildly cursed edition
+  * Upstream Linux ${KERNEL_VERSION} with the kernel-deb $(flavor) configuration
 
- -- ${MAINTAINER:-"Kernel Builder <kernel@$(hostname)>"}  $(date -R)
+ -- ${MAINTAINER:-Kernel Builder <kernel@localhost>}  $(date -R)
 EOF
 
-    # Build the package
-    # Use --include-removal to properly handle file deletions between kernel versions
-    # This prevents dpkg-source's quilt format handler from crashing on missing files
     log "Building source package..."
     dpkg-source -b . || fatal "dpkg-source failed"
 
-    # Move artifacts
-    mkdir -p "$RELEASEDIR"
+    local archive_name
+    archive_name="${package_name}_${KERNEL_VERSION}_$(suffix)_source.zip"
+    rm -f "$RELEASEDIR/$archive_name" "$RELEASEDIR/$archive_name.sha256sum"
+    zip -j "$RELEASEDIR/$archive_name" ../"${package_name}_${KERNEL_VERSION}"* || fatal "Zip packaging failed"
+    (cd "$RELEASEDIR" && sha256sum "$archive_name" > "$archive_name.sha256sum") || fatal "Checksum generation failed"
+    rm -f ../"${package_name}_${KERNEL_VERSION}"*.dsc ../"${package_name}_${KERNEL_VERSION}"*.tar.*
+    rm -rf debian
 
-    # Archive the source artifacts
-    local archive_name="${package_name}_${KERNEL_VERSION}_${suffix}_source.zip"
-    zip -j "$RELEASEDIR/$archive_name" ../${package_name}_${KERNEL_VERSION}* || fatal "Zip packaging failed"
-
-    # SHA256 checksum
-    local checksum_file="$RELEASEDIR/${archive_name}.sha256sum"
-    sha256sum "$RELEASEDIR/$archive_name" > "$checksum_file" || fatal "Checksum generation failed"
-
-    # Clean up raw source files
-    rm -f ../${package_name}_${KERNEL_VERSION}*.dsc ../${package_name}_${KERNEL_VERSION}*.tar.*
-
-    popd >/dev/null # source dir
-    popd >/dev/null # source parent dir
-
+    popd >/dev/null
+    popd >/dev/null
     log "Source package archive created: $archive_name"
-    log "Checksum generated at $checksum_file"
 }
 
 ##
-# The main entry point of the script.
-# It parses configuration and arguments, then routes execution to the appropriate function
-# based on the user's request (e.g., run a build, clean up, or show menuconfig).
+# Writes the final .config back to the config directory (the git repo) with
+# machine-specific settings reset, so the configs stay the same on every machine.
 ##
-main() {
-    # Capture the start time
-    local start_time
-    start_time=$(date +%s)
-
-    check_required_tools
-    check_optional_tools
-    parse_config
-    parse_args "$@"
-
-    if [[ "$DRY_RUN" == true ]]; then
-        log "Dry run enabled: builds and package artifacts will be created, but uploads and publications are disabled." "INFO"
-        NTFY_URL=""
-    fi
-
-    # Handle version detection
-    if [[ -z "$KERNEL_VERSION" ]]; then
-        log "No version specified, detecting latest stable version..."
-        if ! KERNEL_VERSION=$(detect_latest_kernel 2>/dev/null); then
-            fatal "Could not determine latest kernel version"
-        fi
-        log "Detected latest stable version: $KERNEL_VERSION"
-    fi
-
-    # Command routing
-    if [[ "${MENUCONFIG:-false}" == true ]]; then
-        run_menuconfig
-    elif [[ "$PUBLISH_ONLY" == true ]]; then
-        if [[ "$DRY_RUN" == true ]]; then
-            log "Dry run: skipping --publish GitHub release action." "INFO"
-        else
-            release_to_github "$KERNEL_VERSION"
-        fi
-    elif [[ "$CLEAN_BUILD" == true ]]; then
-        cleanup_artifacts
+archive_config() {
+    local target
+    target="${CONFIGDIR}/$(flavor)-${ARCH}.config"
+    log "Archiving .config to ${target}"
+    if cp "${SOURCEDIR}/.config" "$target"; then
+        "${SOURCEDIR}/scripts/config" --file "$target" --set-str MODULE_SIG_KEY "$THROWAWAY_KEY"
     else
-        run_standard_build
+        log "Failed to archive .config to ${target}" "WARN"
     fi
+}
 
-    # Calculate and log build duration in HH:MM:SS format
-    local end_time elapsed hours minutes seconds elapsed_formatted
-    end_time=$(date +%s)
-    elapsed=$(( end_time - start_time ))
-    hours=$(( elapsed / 3600 ))
-    minutes=$(( (elapsed % 3600) / 60 ))
-    seconds=$(( elapsed % 60 ))
-    elapsed_formatted=$(printf '%02d:%02d:%02d' "$hours" "$minutes" "$seconds")
-    log "Build completed successfully in ${elapsed_formatted} (HH:MM:SS)." "INFO"
-
-    exit 0
+ccache_hit_rate() {
+    command -v ccache >/dev/null || { echo ""; return 0; }
+    ccache --print-stats 2>/dev/null | awk -F'\t' '
+        $1 == "direct_cache_hit" || $1 == "preprocessed_cache_hit" { hit += $2 }
+        $1 == "cache_miss" { miss += $2 }
+        END { if (hit + miss > 0) printf "%d", hit * 100 / (hit + miss) }'
 }
 
 ##
-# Defines the standard, end-to-end build workflow.
-# This function calls all the necessary steps in sequence to go from source code to final packages.
+# Records what was built, for 'make upload/publish' (version) and buildtime (stats).
 ##
-run_standard_build() {
-    log "Starting build for Linux $KERNEL_VERSION"
+write_build_record() {
+    local record
+    record="${RELEASEDIR}/.last-build-$(flavor)-${ARCH}"
+    {
+        echo "version=${KERNEL_VERSION}"
+        echo "flavor=$(flavor)"
+        echo "arch=${ARCH}"
+        echo "signed=${SIGNED}"
+        echo "compiler=$([[ "$USE_LLVM" == true ]] && echo "clang${LLVM_VERSION:+-$LLVM_VERSION}" || echo gcc)"
+        echo "ccache_hit=$(ccache_hit_rate)"
+        echo "finished=$(date +%s)"
+    } > "$record"
+    echo "$KERNEL_VERSION" > "${RELEASEDIR}/.last-version"
+    log "Build record written to $record" "INFO"
+}
+
+# --- Upload and publish (work from the release zips) ---
+
+# Zips (binary, not source) of a built version.
+release_zips() {
+    find "$RELEASEDIR" -maxdepth 1 -type f -name "*-kernel_${KERNEL_VERSION}_$(deb_arch)_*.zip" -print0
+}
+
+##
+# Checks that the debs in a directory carry the stable signature: vmlinuz via
+# sbverify, modules via their signer. Returns non-zero with a log message if not.
+##
+verify_signed_debs() {
+    local dir="$1" deb tmp ok=0 expected_signer signer ko
+    if [[ ! -r "$SIGNING_CERT" ]]; then
+        log "No signing certificate at $SIGNING_CERT; cannot verify signatures." "ERROR"
+        return 1
+    fi
+    expected_signer=$(openssl x509 -in "$SIGNING_CERT" -noout -subject -nameopt multiline | awk -F' = ' '/commonName/ {print $2}')
+
+    while IFS= read -r -d '' deb; do
+        tmp=$(mktemp -d)
+        dpkg-deb -x "$deb" "$tmp"
+        local img
+        for img in "$tmp"/boot/vmlinuz-*; do
+            if ! sbverify --cert "$SIGNING_CERT" "$img" >/dev/null 2>&1; then
+                log "$(basename "$deb"): kernel image is not signed with the stable key" "ERROR"
+                rm -rf "$tmp"; return 1
+            fi
+        done
+        ko=$(find "$tmp/lib/modules" "$tmp/usr/lib/modules" -name '*.ko*' -print -quit 2>/dev/null || true)
+        if [[ -n "$ko" ]]; then
+            signer=$(modinfo -F signer "$ko" 2>/dev/null || true)
+            if [[ "$signer" != "$expected_signer" ]]; then
+                log "$(basename "$deb"): modules signed by '${signer:-nobody}', expected '${expected_signer}'" "ERROR"
+                rm -rf "$tmp"; return 1
+            fi
+        fi
+        rm -rf "$tmp"
+        ok=1
+    done < <(find "$dir" -maxdepth 1 -type f -name 'linux-image-*.deb' ! -name '*-dbg_*' -print0)
+
+    [[ $ok -eq 1 ]] || { log "No linux-image package found to verify" "ERROR"; return 1; }
+    return 0
+}
+
+# Unpacks every release zip of the version into $1 and verifies the signatures.
+stage_release_debs() {
+    local stage="$1" zips=() zip
+    mapfile -d '' -t zips < <(release_zips)
+    [[ ${#zips[@]} -gt 0 ]] || fatal "No release zips for ${KERNEL_VERSION} ($(deb_arch)) in $RELEASEDIR"
+
+    local sub
+    for zip in "${zips[@]}"; do
+        sub="$stage/$(basename "$zip" .zip)"
+        mkdir -p "$sub"
+        unzip -q -o "$zip" -d "$sub" || fatal "Failed to unzip $zip"
+        if ! verify_signed_debs "$sub"; then
+            if [[ "$ALLOW_UNSIGNED" == true ]]; then
+                log "$(basename "$zip") is not signed with the stable key; continuing (--allow-unsigned)." "WARN"
+            else
+                fatal "$(basename "$zip") is not signed with the stable key. Rebuild with the key in place, or pass --allow-unsigned."
+            fi
+        else
+            log "$(basename "$zip"): signatures verified" "INFO"
+        fi
+    done
+}
+
+pkgcloud_push() {
+    local repo="$1" pkg="$2" attempt output
+    for attempt in 1 2 3; do
+        if output=$(package_cloud push "$repo" "$pkg" 2>&1); then
+            log "Uploaded $(basename "$pkg") to $repo"
+            return 0
+        fi
+        if [[ "$output" == *"Filename has already been taken"* ]]; then
+            log "$(basename "$pkg") already exists in $repo; skipping."
+            return 0
+        fi
+        log "Attempt $attempt to push $(basename "$pkg") to $repo failed: $output" "WARN"
+        sleep 2
+    done
+    log "Failed to upload $(basename "$pkg") to $repo after 3 attempts." "ERROR"
+    return 1
+}
+
+upload_release() {
+    resolve_built_version
+    command -v package_cloud >/dev/null || fatal "package_cloud not found"
+    [[ -n "$PACKAGECLOUD_DEB" ]] || fatal "packagecloud_deb is not set in config.json"
+    if [[ "$UPLOAD_NEXUS" == true ]]; then
+        [[ -n "$NEXUS_USER" && -n "$NEXUS_PW" && -n "$NEXUS_REPO" ]] || fatal "Nexus credentials or repo not configured"
+    fi
+
+    local stage failed=0 pkg repo
+    stage=$(mktemp -d)
+    stage_release_debs "$stage"
+
+    local debs=()
+    mapfile -d '' -t debs < <(find_debs "$stage")
+    log "Uploading ${#debs[@]} packages for ${KERNEL_VERSION}" "INFO"
+
+    for pkg in "${debs[@]}"; do
+        for repo in "$PACKAGECLOUD_DEB" ${PACKAGECLOUD_DEB2:+"$PACKAGECLOUD_DEB2"}; do
+            pkgcloud_push "$repo" "$pkg" || failed=1
+        done
+        if [[ "$UPLOAD_NEXUS" == true ]]; then
+            # Nexus apt repositories take a multipart upload of the .deb.
+            curl --max-time 120 -fsS -u "${NEXUS_USER}:${NEXUS_PW}" \
+                -H "Content-Type: multipart/form-data" --data-binary "@${pkg}" "$NEXUS_REPO" >/dev/null \
+                && log "Uploaded $(basename "$pkg") to Nexus" \
+                || { log "Failed to upload $(basename "$pkg") to Nexus" "ERROR"; failed=1; }
+        fi
+    done
+    rm -rf "$stage"
+    [[ $failed -eq 0 ]] || fatal "Some uploads failed (see above)"
+    log "Upload of ${KERNEL_VERSION} complete." "INFO"
+}
+
+##
+# Commits the refreshed configs, tags the version and creates (or updates)
+# the GitHub release with the zips, checksums and the public signing cert.
+##
+publish_release() {
+    resolve_built_version
+    command -v gh >/dev/null || fatal "GitHub CLI (gh) is required for publishing"
+    [[ -n "$GH_TOKEN" ]] || fatal "gh_token is not set in config.json"
+    [[ "$MAINTAINER" =~ \<.+@.+\> ]] || fatal "Invalid maintainer '$MAINTAINER' (expected 'Name <email>')"
+
+    local version="$KERNEL_VERSION" stage
+    stage=$(mktemp -d)
+    stage_release_debs "$stage"
+    rm -rf "$stage"
+
+    pushd "$GITREPO" >/dev/null || fatal "Cannot enter the git repo at $GITREPO"
+    git config --global --add safe.directory "$GITREPO"
+    export GH_TOKEN
+    gh auth status >/dev/null 2>&1 || fatal "GitHub authentication failed"
+    gh auth setup-git || fatal "gh auth setup-git failed"
+    git config --global user.name "${MAINTAINER%% <*}"
+    local email="${MAINTAINER##*<}"
+    git config --global user.email "${email%>}"
+
+    # Only the configs (and the public cert); never sweep up anything else.
+    git add kernel-configs/
+    [[ -f "$PUBLIC_CERT" ]] && git add "$PUBLIC_CERT"
+    if git diff --cached --quiet; then
+        log "No config changes to commit"
+    else
+        git commit -m "$version" || fatal "git commit failed"
+    fi
+    if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+        log "Tag '$version' already exists." "WARN"
+    else
+        git tag "$version"
+    fi
+    git push || fatal "git push failed"
+    git push origin "refs/tags/$version" || fatal "Pushing tag $version failed"
+
+    local notes="$stage.md" variant f
+    {
+        echo "Kernel release: $version"
+        echo ""
+        echo "Includes linux-image, linux-headers and linux-libc-dev, plus a meta-package per variant."
+        echo ""
+        echo "Variants:"
+        [[ -f "${RELEASEDIR}/config_changes-vanilla-${version}-enriched.md" ]] && echo "- vanilla-kernel: full Debian-based config"
+        [[ -f "${RELEASEDIR}/config_changes-vm-${version}-enriched.md" ]] && echo "- vm-kernel: minimal driver footprint for virtual machines"
+        [[ -f "${RELEASEDIR}/config_changes-rt-${version}-enriched.md" ]] && echo "- rt-kernel: real-time configuration"
+        echo ""
+        echo "Kernel image and modules are signed with the kernel-deb key; for Secure Boot, enroll \`$(basename "$PUBLIC_CERT")\` with mokutil (see README)."
+        echo "Source code is included as a ZIP archive (quilt format)."
+        echo "Built with a mildly cursed Bash script."
+        for variant in vanilla vm rt; do
+            f="${RELEASEDIR}/config_changes-${variant}-${version}-enriched.md"
+            if [[ -s "$f" ]]; then
+                echo ""
+                echo "## ${variant} configuration changes"
+                echo ""
+                cat "$f"
+            fi
+        done
+    } > "$notes"
+
+    local assets=()
+    mapfile -d '' -t assets < <(find "$RELEASEDIR" -maxdepth 1 -type f \( -name "*_${version}_*.zip" -o -name "*_${version}_*.zip.sha256sum" \) -print0)
+    [[ ${#assets[@]} -gt 0 ]] || fatal "No release assets for $version in $RELEASEDIR"
+    if [[ -f "$PUBLIC_CERT" ]]; then
+        assets+=("$GITREPO/$PUBLIC_CERT")
+    else
+        log "Public certificate $PUBLIC_CERT not found in the repo; not attaching it." "WARN"
+    fi
+
+    if gh release view "$version" >/dev/null 2>&1; then
+        log "Release $version exists; replacing its assets." "INFO"
+        gh release upload "$version" "${assets[@]}" --clobber || fatal "Asset upload failed"
+    else
+        gh release create "$version" -t "Kernel release: $version" -F "$notes" "${assets[@]}" \
+            || fatal "Creating the GitHub release failed"
+    fi
+    rm -f "$notes"
+    popd >/dev/null
+    log "Release $version published to GitHub." "INFO"
+}
+
+# --- Cleanup ---
+
+cleanup_artifacts() {
+    log "Cleaning up build artifacts..."
+    [[ -n "${BUILDPATH:-}" && -d "$BUILDPATH" && "$BUILDPATH" != "/" ]] || return 0
+
+    find "$BUILDPATH" -maxdepth 1 -type f \( -name '*.deb' -o -name '*.buildinfo' -o -name '*.changes' \
+        -o -name '*.dsc' -o -name '*.orig.tar.*' -o -name '*.debian.tar.*' \) -delete 2>/dev/null || true
+    find "$BUILDPATH" -mindepth 1 -maxdepth 1 -type d \( -name 'linux-*' -o -name '*-kernel' \) \
+        -exec rm -rf {} + 2>/dev/null || true
+    log "Cleanup completed."
+}
+
+##
+# Deletes all but the newest $PRUNE_KEEP versions from the release and build dirs.
+##
+prune_releases() {
+    local versions=() v
+    mapfile -t versions < <(find "$RELEASEDIR" -maxdepth 1 -type f -name '*-kernel_*.zip' -printf '%f\n' \
+        | sed -E 's/^[a-z0-9]+-kernel_([0-9][^_]*)_.*/\1/' | sort -uV)
+    local count=${#versions[@]}
+    if (( count <= PRUNE_KEEP )); then
+        log "Only ${count} version(s) present; nothing to prune." "INFO"
+        return 0
+    fi
+    for v in "${versions[@]:0:count-PRUNE_KEEP}"; do
+        log "Pruning ${v}" "INFO"
+        find "$RELEASEDIR" -maxdepth 1 -type f \( -name "*_${v}_*" -o -name "config_changes-*-${v}.diff" \
+            -o -name "config_changes-*-${v}-enriched.md" \) -print -delete
+        find "$BUILDPATH" -maxdepth 1 -type f -name "linux-${v}.tar.*" -print -delete
+    done
+    # Diffs from before they carried a version in their name
+    find "$RELEASEDIR" -maxdepth 1 -type f -regextype posix-extended \
+        -regex '.*/config_changes-[a-z]+(-enriched)?\.(diff|md)' -print -delete
+    log "Kept: ${versions[*]:count-PRUNE_KEEP}" "INFO"
+}
+
+log_environment() {
+    local compiler
+    if [[ "$USE_LLVM" == true ]]; then
+        compiler=$("clang${LLVM_VERSION:+-$LLVM_VERSION}" --version 2>/dev/null | head -n1 || echo "clang not found")
+    else
+        compiler=$("${CROSS_COMPILE}gcc" --version 2>/dev/null | head -n1 || echo "gcc not found")
+    fi
+    log "Build environment:
+Kernel: ${KERNEL_VERSION} | Flavor: $(flavor) | Arch: ${ARCH} | CPUs: $(nproc) | Mem: $(free -h | awk '/Mem:/{print $2}')
+Compiler: ${compiler}
+ccache: $(ccache --version 2>/dev/null | head -n1 || echo "not found") | dir: ${CCACHE_DIR:-default} | max: ${CCACHE_MAXSIZE:-default}
+Options: LLVM=$USE_LLVM LTO=$USE_LTO RT=$USE_RT VM=$USE_VM PATCHES=$ADD_PATCHES" "INFO"
+}
+
+# --- Main ---
+
+on_exit() {
+    local exit_code=$?
+    if [[ $exit_code -ne 0 && "$MODE" == "build" ]]; then
+        log "Build failed with exit code $exit_code. Cleaning up..." "ERROR"
+        cleanup_artifacts || true
+    fi
+    exit $exit_code
+}
+
+run_build() {
+    ensure_build_version
+    mkdir -p "$BUILDPATH" "$RELEASEDIR"
     log_environment
+    command -v ccache >/dev/null && ccache -z >/dev/null
+
     prepare_source_tree
     apply_patches
     generate_source_package
     build_kernel
+    sign_image_deb
     metapackage
-    upload_kernel
     package_kernel
     config_diff
     archive_config
+    write_build_record
     cleanup_artifacts
-
 }
 
-# Execute the main function, passing all script arguments to it.
-main "$@"
+main() {
+    trap on_exit EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+
+    local start_time=$SECONDS
+    check_required_tools
+    parse_args "$@"
+    parse_config
+    [[ "$FORCE_GCC" == true ]] && USE_LLVM=false
+    if [[ "$USE_LTO" == true && "$USE_LLVM" != true ]]; then
+        fatal "--lto needs the LLVM toolchain (llvm in config.json or --llvm)"
+    fi
+
+    case "$MODE" in
+        build)      run_build ;;
+        upload)     upload_release ;;
+        publish)    publish_release ;;
+        menuconfig) run_menuconfig ;;
+        clean)      cleanup_artifacts ;;
+        prune)      prune_releases ;;
+    esac
+
+    local elapsed=$(( SECONDS - start_time ))
+    log "Done (${MODE}) in $(printf '%02d:%02d:%02d' $((elapsed / 3600)) $((elapsed % 3600 / 60)) $((elapsed % 60)))." "INFO"
+}
+
+# Only run when executed, so the functions can be sourced (test_enrich_diff.sh).
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

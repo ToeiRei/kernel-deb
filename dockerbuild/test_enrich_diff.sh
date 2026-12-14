@@ -1,18 +1,16 @@
 #!/usr/bin/env bash
-# Test script for enrich_diff_markdown function
-# Usage: ./test_enrich_diff.sh [diff_file]
-
+# Runs enrich_diff_markdown from kbuild2 on a config diff and prints the result.
+# Usage: test_enrich_diff.sh [diff_file]   (in the container: make test-enrich DIFF=/release/...)
 set -euo pipefail
 
-diff_file="${1:-../release/config_changes-vm.diff}"
-output_file="${diff_file}.enriched.md"
+diff_file="${1:-$(ls -t /release/config_changes-*.diff 2>/dev/null | head -n1)}"
+[[ -n "$diff_file" && -f "$diff_file" ]] || { echo "No diff file given or found" >&2; exit 1; }
 
-# Import the enrich_diff_markdown function from kbuild2.sh
-source "./kbuild2.sh"
+# kbuild2 only runs main when executed, so sourcing just loads its functions.
+kbuild="/usr/local/bin/kbuild2"
+[[ -f "$kbuild" ]] || kbuild="$(dirname "$0")/kbuild2.sh"
+# shellcheck source=kbuild2.sh
+source "$kbuild"
 
-echo "Testing enrich_diff_markdown on $diff_file..."
-if enrich_diff_markdown "$diff_file" > "$output_file"; then
-    echo "Enrichment succeeded. Output: $output_file"
-else
-    echo "Enrichment failed. See $output_file for fallback or errors."
-fi
+echo "Enriching $diff_file ..." >&2
+enrich_diff_markdown "$diff_file"
