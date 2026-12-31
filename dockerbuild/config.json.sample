@@ -5,7 +5,7 @@
   "patchdir": "/patches",
   "ccopts": "ccache",
   "llvm": "0",
-  "homepage": "https://toeirei.github.io/kernel-deb/",
+  "homepage": "https://kernel-deb.stargazer.at/",
   "maintainer": "Viktoria Rei Bauer <debian@stargazer.at>",
   "packagecloud_deb": "debian-kernels/buster/debian/trixie",
   "packagecloud_deb2": "debian-kernels/buster/debian/bookworm",

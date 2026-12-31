@@ -1,65 +1,27 @@
-# Recent Vanilla Kernels for Debian Based Distributions
+# Recent Vanilla Kernels for Debian
 
-[![Generic badge](https://img.shields.io/badge/deb-packagecloud.io-844fec.svg)](https://packagecloud.io/debian-kernels/buster)
+Recent, unpatched Linux kernels from kernel.org as Debian packages, for hardware that needs something newer than Debian's own kernel. For Debian 13 (trixie) and 12 (bookworm) on amd64.
 
-## Need a Newer Kernel, Fast?
-
-Debian's solid, but sometimes you need something fresh under the hood.  This repo delivers recent vanilla Linux kernels for Debian distributions, pre-configured and ready to roll. No kernel builds, no messy deb shuffling – just get it done.
-
-## How It Works
-
-I start with the trusty Debian kernel configuration found in `/boot/config-*` and update it for each new kernel with `make olddefconfig` (new options take their defaults). Then `make bindeb-pkg` builds the Debian packages, and a small meta-package (`vanilla-kernel` / `vm-kernel`) pulls in the image and headers and lets your system know a reboot is due.
-
-The kernels are built with Debian's gcc. The kernel image and all modules are signed with the kernel-deb key, so they work with Secure Boot once you enroll that key (see below).
-
-
-## What's Included?
-
-* **Debian Kernel:** Fresh from the source, configured using the Debian template.
-* **VM Kernel:** Optimized for virtual machines with stripped drivers.
+**Website: https://kernel-deb.stargazer.at** has the downloads, checksums, [Secure Boot steps](https://kernel-deb.stargazer.at/secure-boot/) and [FAQ](https://kernel-deb.stargazer.at/faq/).
 
 ## Installation
 
-**Debian:**
+```bash
+curl -fsSL https://packagecloud.io/install/repositories/debian-kernels/buster/script.deb.sh | sudo bash
+sudo apt update
+sudo apt install vanilla-kernel   # in a virtual machine: vm-kernel
+```
 
-1. Add the repository:
-   ```bash
-   curl -s https://packagecloud.io/install/repositories/debian-kernels/buster/script.deb.sh | sudo bash
-   ```
-2. Install your chosen kernel: 
-   ```bash
-   sudo apt update
-   sudo apt install <kernel-flavor>
-   ```
-   (Replace `<kernel-flavor>` with "vanilla-kernel" or "vm-kernel")
+Install only one of the two. With Secure Boot on, enroll the signing key before you reboot.
 
-**Other Debian Based Distributions:**
+## Signing key
 
-1. Download the `.zip` files from the release page.
-2. Unzip and use `dpkg -i *.deb`. (Ubuntu also works fine!)
+The kernel image and all modules are signed. To use them with Secure Boot, download [`kernel-deb-signing.der`](certs/kernel-deb-signing.der), compare its fingerprint with the one below, and enroll it:
 
-**Non-Debian Packages:**
-
-Try [Alien](https://sourceforge.net/projects/alien-pkg-convert/) to convert packages.
-
-## Secure Boot
-
-With Secure Boot on, your firmware only boots kernels signed by a key it trusts. Enroll the kernel-deb key once with shim's MOK manager, and every kernel from this repo will boot:
-
-1. Download `kernel-deb-signing.der` from [the certs folder](certs/) or any release, and check that its fingerprint matches the one below:
-   ```bash
-   openssl x509 -inform DER -in kernel-deb-signing.der -noout -fingerprint -sha256
-   ```
-2. Import it and choose a one-time password:
-   ```bash
-   sudo mokutil --import kernel-deb-signing.der
-   ```
-3. Reboot. The blue MOK manager screen appears: choose *Enroll MOK*, confirm and enter that password.
-4. Check it after booting: `mokutil --test-key kernel-deb-signing.der` should say the key is already enrolled.
-
-Without Secure Boot you don't need to do anything.
-
-**The kernel-deb signing key**
+```bash
+openssl x509 -inform DER -in kernel-deb-signing.der -noout -fingerprint -sha256
+sudo mokutil --import kernel-deb-signing.der
+```
 
 | | |
 |---|---|
@@ -68,8 +30,7 @@ Without Secure Boot you don't need to do anything.
 | SHA-1 (as `mokutil --list-enrolled` shows it) | `F9:3A:39:3E:F0:92:49:37:08:D2:DC:CC:38:97:35:3C:80:B1:46:05` |
 | Valid until | 2036-12-11 |
 
-Every kernel image and module from this repo is signed with this key. If a download's certificate shows a different fingerprint, don't enroll it; please open an issue instead.
-You can check an installed module with `modinfo -F signer <module>`, which should print `toeirei kernel-deb signing key`.
+If the fingerprint is different, don't enroll the key; please open an issue instead. The [website](https://kernel-deb.stargazer.at/secure-boot/) explains every step.
 
 ## Building It Yourself
 
