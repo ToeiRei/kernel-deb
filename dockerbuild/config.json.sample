@@ -14,5 +14,7 @@
   "nexus_repo": "http://nexus.host:8081/repository/DebianKernels/",
   "ntfy_url": "https://my.ntfy/topic",
   "ccache_size": "25G",
-  "gh_token": "ghp_your_token"
+  "gh_token": "ghp_your_token",
+  "site_dispatch_url": "",
+  "site_dispatch_token": ""
 }

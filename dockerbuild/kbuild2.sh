@@ -174,6 +174,8 @@ parse_config() {
     NTFY_URL=$(cfg ntfy_url)
     LD=$(cfg ld)
     GH_TOKEN=$(cfg gh_token)
+    SITE_DISPATCH_URL=$(cfg site_dispatch_url)
+    SITE_DISPATCH_TOKEN=$(cfg site_dispatch_token)
     is_true "$(cfg llvm)" && USE_LLVM=true
 
     local ccache_size
@@ -1234,6 +1236,29 @@ publish_release() {
     rm -f "$notes"
     popd >/dev/null
     log "Release $version published to GitHub." "INFO"
+    trigger_site_deploy
+}
+
+##
+# Starts the website's deploy workflow (Forgejo) so the new release shows up right away.
+# Never fails the publish: the release is already out, and the site also checks every night.
+##
+trigger_site_deploy() {
+    if [[ -z "$SITE_DISPATCH_URL" || -z "$SITE_DISPATCH_TOKEN" ]]; then
+        log "site_dispatch_url or site_dispatch_token is not set; the website updates with its nightly check." "INFO"
+        return 0
+    fi
+    # The token goes in through a file descriptor, so it does not show up in the process list.
+    local status
+    status=$(curl --max-time 30 -sS -o /dev/null -w '%{http_code}' -X POST \
+        -H @<(printf 'Authorization: token %s\n' "$SITE_DISPATCH_TOKEN") \
+        -H "Content-Type: application/json" -d '{"ref":"main"}' "$SITE_DISPATCH_URL") || true
+    if [[ "$status" == 2?? ]]; then
+        log "Website deploy started." "INFO"
+    else
+        log "Could not start the website deploy (HTTP ${status:-none}); the site updates with its nightly check." "WARN"
+    fi
+    return 0
 }
 
 # --- Cleanup ---
