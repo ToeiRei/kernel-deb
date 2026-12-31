@@ -4,6 +4,7 @@
 # Modes:   (default) build    build one flavor, leave zips + a build record in $RELEASEDIR
 #          --upload           push the debs of a built version to packagecloud (and Nexus with --nexus)
 #          --publish          commit configs, tag and create the GitHub release for a built version
+#          --page             start the website deploy without publishing anything
 #          --menuconfig       interactive config editing
 #          --clean            remove build leftovers
 set -euo pipefail
@@ -228,6 +229,7 @@ parse_args() {
             --add-patches) ADD_PATCHES=true ;;
             --upload) MODE="upload" ;;
             --publish) MODE="publish" ;;
+            --page) MODE="page" ;;
             --menuconfig) MODE="menuconfig" ;;
             --clean|--cleanup) MODE="clean" ;;
             --prune) MODE="prune" ;;
@@ -262,6 +264,7 @@ Usage: $SCRIPT_NAME [version] [options]
 Modes (default: build):
   --upload                 Push the debs of a built version to packagecloud
   --publish                Commit configs, tag and create the GitHub release
+  --page                   Start the website deploy (needs site_dispatch_* in config.json)
   --menuconfig             Edit a config interactively
   --clean                  Remove build leftovers
   --prune [--keep N]       Delete all but the newest N versions (default 2) from release and build dirs
@@ -1236,17 +1239,18 @@ publish_release() {
     rm -f "$notes"
     popd >/dev/null
     log "Release $version published to GitHub." "INFO"
-    trigger_site_deploy
+    # The release is already out, so a problem here must not fail the publish.
+    trigger_site_deploy || log "The website updates with its nightly check instead." "INFO"
 }
 
 ##
 # Starts the website's deploy workflow (Forgejo) so the new release shows up right away.
-# Never fails the publish: the release is already out, and the site also checks every night.
+# Returns non-zero with a log message if it could not.
 ##
 trigger_site_deploy() {
     if [[ -z "$SITE_DISPATCH_URL" || -z "$SITE_DISPATCH_TOKEN" ]]; then
-        log "site_dispatch_url or site_dispatch_token is not set; the website updates with its nightly check." "INFO"
-        return 0
+        log "site_dispatch_url or site_dispatch_token is not set in config.json; not starting the website deploy." "INFO"
+        return 1
     fi
     # The token goes in through a file descriptor, so it does not show up in the process list.
     local status
@@ -1256,9 +1260,9 @@ trigger_site_deploy() {
     if [[ "$status" == 2?? ]]; then
         log "Website deploy started." "INFO"
     else
-        log "Could not start the website deploy (HTTP ${status:-none}); the site updates with its nightly check." "WARN"
+        log "Could not start the website deploy (HTTP ${status:-none})." "WARN"
+        return 1
     fi
-    return 0
 }
 
 # --- Cleanup ---
@@ -1398,6 +1402,7 @@ main() {
         build)      run_build ;;
         upload)     upload_release ;;
         publish)    publish_release ;;
+        page)       trigger_site_deploy || exit 1 ;;
         menuconfig) run_menuconfig ;;
         clean)      cleanup_artifacts ;;
         prune)      prune_releases ;;

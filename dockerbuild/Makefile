@@ -3,6 +3,7 @@
 #   make upload     push the last build to packagecloud   (V=x.y.z for another version, NEXUS=1 for Nexus too)
 #   make publish    commit configs, tag and create the GitHub release
 #   make release    all three in a row
+#   make page       deploy the website now (publish does this by itself)
 #   make help       everything else
 
 # Per-machine overrides (gitignored), e.g. USE_LOCAL_MIRROR=true or CCACHE_HOST_DIR=/fast/disk/ccache
@@ -49,7 +50,7 @@ endef
 
 # Builds share build/ and release/: never run them in parallel
 .NOTPARALLEL:
-.PHONY: help default vanilla vm upload publish release menuconfig shell build build-cross check-image \
+.PHONY: help default vanilla vm upload publish release page menuconfig shell build build-cross check-image \
         check-cross-image cross cross-shell keygen bundle doctor prune clean clean-ccache mrproper test-enrich
 .DEFAULT_GOAL := default
 
@@ -67,6 +68,9 @@ release:  ## Build, upload and publish in one go
 	$(MAKE) default
 	$(MAKE) upload
 	$(MAKE) publish
+
+page: check-image  ## Deploy the website now, without a kernel release
+	$(DOCKER_COMPOSE) run --rm $(SERVICE) --page
 
 ##@ Single builds
 
